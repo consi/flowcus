@@ -91,6 +91,17 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    /// NetFlow v9 identifies an exporter by its source IP and Source ID
+    /// (observation_domain_id), not by the UDP source port. IPFIX keeps the
+    /// transport endpoint because its templates are scoped to a transport session.
+    fn template_exporter(exporter: SocketAddr, protocol_version: u16) -> SocketAddr {
+        if protocol_version == 9 {
+            SocketAddr::new(exporter.ip(), 0)
+        } else {
+            exporter
+        }
+    }
+
     pub fn new(template_expiry_secs: u64) -> Self {
         Self {
             templates: HashMap::new(),
@@ -111,6 +122,7 @@ impl SessionStore {
         record: &TemplateRecord,
         protocol_version: u16,
     ) {
+        let exporter = Self::template_exporter(exporter, protocol_version);
         if record.field_specifiers.is_empty() {
             // Template withdrawal (RFC 7011 Section 8.1)
             if record.template_id == crate::protocol::TEMPLATE_SET_ID {
@@ -187,6 +199,7 @@ impl SessionStore {
         record: &OptionsTemplateRecord,
         protocol_version: u16,
     ) {
+        let exporter = Self::template_exporter(exporter, protocol_version);
         if record.field_specifiers.is_empty() {
             // Options template withdrawal (RFC 7011 Section 8.1)
             if record.template_id == crate::protocol::OPTIONS_TEMPLATE_SET_ID {
@@ -292,9 +305,10 @@ impl SessionStore {
         exporter: SocketAddr,
         observation_domain_id: u32,
         template_id: u16,
+        protocol_version: u16,
     ) -> Option<&CachedTemplate> {
         let key = TemplateKey {
-            exporter,
+            exporter: Self::template_exporter(exporter, protocol_version),
             observation_domain_id,
             template_id,
         };
@@ -385,7 +399,7 @@ mod tests {
         let tmpl = test_template(256);
 
         store.update_template(addr, 1, &tmpl, 10);
-        let cached = store.get_template(addr, 1, 256).unwrap();
+        let cached = store.get_template(addr, 1, 256, 10).unwrap();
         assert_eq!(cached.field_specifiers.len(), 2);
         assert_eq!(cached.min_record_length, 8);
     }
@@ -416,9 +430,33 @@ mod tests {
         store.update_template(a2, 1, &test_template(256), 10);
         assert_eq!(store.template_count(), 2);
 
-        assert!(store.get_template(a1, 1, 256).is_some());
-        assert!(store.get_template(a2, 1, 256).is_some());
-        assert!(store.get_template(a1, 2, 256).is_none()); // different domain
+        assert!(store.get_template(a1, 1, 256, 10).is_some());
+        assert!(store.get_template(a2, 1, 256, 10).is_some());
+        assert!(store.get_template(a1, 2, 256, 10).is_none()); // different domain
+    }
+
+    #[test]
+    fn netflow_v9_templates_are_shared_across_udp_source_ports() {
+        let mut store = SessionStore::new(1800);
+        let template_sender: SocketAddr = "192.168.10.1:53911".parse().unwrap();
+        let data_sender: SocketAddr = "192.168.10.1:39394".parse().unwrap();
+
+        store.update_template(template_sender, 0, &test_template(1024), 9);
+
+        assert!(store.get_template(data_sender, 0, 1024, 9).is_some());
+        assert_eq!(store.template_count(), 1);
+    }
+
+    #[test]
+    fn ipfix_templates_remain_scoped_to_transport_endpoint() {
+        let mut store = SessionStore::new(1800);
+        let template_sender: SocketAddr = "192.168.10.1:53911".parse().unwrap();
+        let data_sender: SocketAddr = "192.168.10.1:39394".parse().unwrap();
+
+        store.update_template(template_sender, 0, &test_template(1024), 10);
+
+        assert!(store.get_template(template_sender, 0, 1024, 10).is_some());
+        assert!(store.get_template(data_sender, 0, 1024, 10).is_none());
     }
 
     #[test]
