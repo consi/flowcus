@@ -2478,11 +2478,13 @@ impl QueryExecutor {
         let total_result_rows = result_rows.len() as u64;
         let paginated_rows = if !is_aggregate {
             let start = (offset as usize).min(result_rows.len());
-            let end = (start + limit as usize).min(result_rows.len());
+            let end = start.saturating_add(limit as usize).min(result_rows.len());
             result_rows[start..end].to_vec()
         } else {
             total_matching_rows = total_result_rows;
-            result_rows
+            let start = (offset as usize).min(result_rows.len());
+            let end = start.saturating_add(limit as usize).min(result_rows.len());
+            result_rows[start..end].to_vec()
         };
 
         let total_parts_skipped =

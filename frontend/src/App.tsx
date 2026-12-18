@@ -12,6 +12,7 @@ import { ExportModal } from './ExportModal';
 import { TimeHistogram } from './TimeHistogram';
 import {
   executeStructuredQuery,
+  executeQuery,
   fetchInfo,
   fetchInterfaces,
   fetchQuerySchema,
@@ -279,6 +280,10 @@ export function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [queryGen, setQueryGen] = useState(0);
+  const [queryMode, setQueryMode] = useState<'builder' | 'fql'>('builder');
+  const [fqlText, setFqlText] = useState(
+    'last 24h | group by src, sport, dst, dport, proto | sum(bytes), sum(packets), count()'
+  );
 
   // Query state — initialized from URL params if present
   const [timeRange, setTimeRange] = useState<StructuredTimeRange>(
@@ -438,6 +443,55 @@ export function App() {
     }
   }, [timeRange, filters]);
 
+  const lastFqlReq = useRef<{ query: string; timeRange: { start: number; end: number } } | null>(null);
+
+  const handleFqlExecute = useCallback(async () => {
+    const query = fqlText.trim();
+    if (!query) {
+      setQueryError({ error: 'Enter an FQL query' });
+      return;
+    }
+
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setLoading(true);
+    setQueryError(null);
+    setSelectedRow(null);
+    setQueryGen((g) => g + 1);
+    lastStructuredReq.current = null;
+
+    try {
+      const res = await executeQuery(query, 0, 1000, undefined, controller.signal);
+      if (controller.signal.aborted) return;
+
+      setColumns(res.columns);
+      setAllRows(res.rows);
+      setStats(res.stats);
+      setExplain(null);
+      lastFqlReq.current = {
+        query,
+        timeRange: res.time_range,
+      };
+      setPagination({
+        offset: 0,
+        limit: res.pagination.limit,
+        total: res.pagination.total,
+        has_more: res.pagination.has_more,
+      });
+    } catch (err: unknown) {
+      if (controller.signal.aborted) return;
+      if (err && typeof err === 'object' && 'error' in err) {
+        setQueryError(err as QueryError);
+      } else {
+        setQueryError({ error: err instanceof Error ? err.message : 'Unknown error' });
+      }
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }, [fqlText]);
+
   const handleCancel = useCallback(() => {
     if (abortRef.current) {
       abortRef.current.abort();
@@ -463,6 +517,9 @@ export function App() {
   // debounced to avoid rapid re-queries during interaction.
   const prevTimeRange = useRef(timeRange);
   useEffect(() => {
+    // FQL queries manage their own time range.
+    if (queryMode !== 'builder') return;
+
     // Skip if this is the initial render (handled above)
     if (prevTimeRange.current === timeRange) return;
     prevTimeRange.current = timeRange;
@@ -479,18 +536,71 @@ export function App() {
       handleExecute();
     }, 400);
     return () => clearTimeout(timer);
-  }, [timeRange, handleExecute]);
+  }, [timeRange, handleExecute, queryMode]);
 
   // Auto-refresh timer
   useEffect(() => {
-    if (refreshInterval <= 0) return;
+    if (queryMode !== 'builder' || refreshInterval <= 0) return;
     const timer = setInterval(() => {
       handleExecute();
     }, refreshInterval * 1000);
     return () => clearInterval(timer);
-  }, [refreshInterval, handleExecute]);
+  }, [refreshInterval, handleExecute, queryMode]);
 
   const loadMore = useCallback(async () => {
+    if (queryMode === 'fql') {
+      const req = lastFqlReq.current;
+      if (!pagination?.has_more || loadingMore || !req) return;
+
+      const offset = allRows.length;
+      const pageLimit = pagination.limit;
+      const controller = new AbortController();
+
+      if (abortRef.current) abortRef.current.abort();
+      abortRef.current = controller;
+      setLoadingMore(true);
+
+      try {
+        const res = await executeQuery(
+          req.query,
+          offset,
+          pageLimit,
+          undefined,
+          controller.signal,
+        );
+
+        if (controller.signal.aborted) return;
+
+        if (res.rows.length === 0) {
+          setPagination((prev) => prev ? { ...prev, has_more: false } : prev);
+          return;
+        }
+
+        setAllRows((prev) => [...prev, ...res.rows]);
+        setPagination({
+          offset: offset + res.rows.length,
+          limit: res.pagination.limit,
+          total: res.pagination.total,
+          has_more: res.pagination.has_more,
+        });
+        setStats(res.stats);
+      } catch (err: unknown) {
+        if (!controller.signal.aborted) {
+          if (err && typeof err === 'object' && 'error' in err) {
+            setQueryError(err as QueryError);
+          } else {
+            setQueryError({
+              error: err instanceof Error ? err.message : 'Unknown error',
+            });
+          }
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setLoadingMore(false);
+      }
+      return;
+    }
+
     if (!pagination?.has_more || loadingMore || !lastStructuredReq.current) return;
 
     const pageLimit = pagination.limit;
@@ -538,7 +648,7 @@ export function App() {
     } finally {
       setLoadingMore(false);
     }
-  }, [pagination, loadingMore, columns]);
+  }, [pagination, loadingMore, columns, queryMode, allRows.length]);
 
   const handleRowSelect = useCallback((index: number) => {
     setSelectedRow(index);
@@ -556,12 +666,13 @@ export function App() {
 
   // Resolve visible column names for export modal
   const resolvedVisibleColumns = useMemo(() => {
+    if (queryMode === 'fql') return columns.map((c) => c.name);
     if (visibleColumns && visibleColumns.length > 0) {
       const names = new Set(columns.map((c) => c.name));
       return visibleColumns.filter((n) => names.has(n));
     }
     return selectVisibleColumns(columns).map((i) => columns[i].name);
-  }, [visibleColumns, columns]);
+  }, [queryMode, visibleColumns, columns]);
 
   return (
     <div className="app">
@@ -654,14 +765,60 @@ export function App() {
           </select>
         </div>
 
-        <SearchBar
-          filters={filters}
-          onChange={setFiltersKeepLimitLast}
-          schema={schema}
-          onExecute={handleExecute}
-          onCancel={handleCancel}
-          loading={loading}
-        />
+        <div className="query-mode-switch">
+          <button
+            className={queryMode === 'builder' ? 'active' : ''}
+            onClick={() => setQueryMode('builder')}
+          >
+            Builder
+          </button>
+          <button
+            className={queryMode === 'fql' ? 'active' : ''}
+            onClick={() => setQueryMode('fql')}
+          >
+            FQL
+          </button>
+        </div>
+
+        {queryMode === 'builder' ? (
+          <SearchBar
+            filters={filters}
+            onChange={setFiltersKeepLimitLast}
+            schema={schema}
+            onExecute={handleExecute}
+            onCancel={handleCancel}
+            loading={loading}
+          />
+        ) : (
+          <div className="fql-editor">
+            <textarea
+              className="fql-input"
+              value={fqlText}
+              onChange={(e) => setFqlText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  if (!loading) handleFqlExecute();
+                }
+              }}
+              placeholder="last 24h | group by src, dst | sum(bytes)"
+              spellCheck={false}
+              aria-label="FQL query"
+            />
+            <div className="fql-actions">
+              <span className="fql-hint">Ctrl+Enter to run</span>
+              {loading ? (
+                <button className="fql-run-btn" onClick={handleCancel}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="fql-run-btn" onClick={handleFqlExecute}>
+                  Run query
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {queryError && (
           <div className="query-error">
@@ -746,7 +903,7 @@ export function App() {
             loadingMore={loadingMore}
             onRowSelect={handleRowSelect}
             selectedRow={selectedRow}
-            visibleColumns={visibleColumns}
+            visibleColumns={queryMode === 'fql' ? null : visibleColumns}
             onColumnConfigChange={setVisibleColumns}
             onAddFilter={handleAddFilter}
           />
