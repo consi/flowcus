@@ -2145,15 +2145,18 @@ impl QueryExecutor {
                                 local_plan: &mut ExecutionPlan,
                                 remaining_rows: Option<usize>|
          -> std::io::Result<ProcessPartResult> {
-            if part_entry.path.join(".merging").exists() {
-                local_plan.steps.push(PlanStep::PartSkippedMerging {
-                    path: part_entry.path.display().to_string(),
-                });
-                return Ok(ProcessPartResult::SkippedMerge);
-            }
-
-            // Acquire read lock — if a merge is deleting this part, skip it.
+            // Acquire the read lock before checking the part state. The
+            // candidate list may have been collected before a merge committed;
+            // checking only before locking allows a stale path to be read after
+            // the merge releases its write lock and removes the source.
             let locked_result = self.part_locks.with_read(&part_entry.path, || {
+                if part_entry.path.join(".merging").exists() || !part_entry.path.is_dir() {
+                    local_plan.steps.push(PlanStep::PartSkippedMerging {
+                        path: part_entry.path.display().to_string(),
+                    });
+                    return Ok(ProcessPartResult::SkippedMerge);
+                }
+
                 self.process_part_columnar(
                     part_entry,
                     &ast_filters,
@@ -4406,7 +4409,7 @@ impl QueryExecutor {
             let bloom_path = part_dir.join("columns").join(format!("{col_name}.bloom"));
             let bloom_result = self.cache.get_blooms_for_column(&bloom_path, col_name);
             if let Err(e) = &bloom_result {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && !part_dir.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("Part merged away: {}", bloom_path.display()),
@@ -4450,7 +4453,7 @@ impl QueryExecutor {
             let bloom_path = part_dir.join("columns").join(format!("{col_name}.bloom"));
             let bloom_result = self.cache.get_blooms_for_column(&bloom_path, col_name);
             if let Err(e) = &bloom_result {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && !part_dir.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("Part merged away: {}", bloom_path.display()),
@@ -4495,7 +4498,7 @@ impl QueryExecutor {
             let marks_path = part_dir.join("columns").join(format!("{col_name}.mrk"));
             let marks_result = self.cache.get_marks_for_column(&marks_path, col_name);
             if let Err(e) = &marks_result {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && !part_dir.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("Part merged away: {}", marks_path.display()),
