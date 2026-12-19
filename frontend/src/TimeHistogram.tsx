@@ -12,6 +12,7 @@ interface TimeHistogramProps {
   onTimeRangeChange: (range: StructuredTimeRange) => void;
   /** Incremented each time the main query is executed, forces histogram refresh. */
   queryGen: number;
+  queryMode: 'builder' | 'fql';
   timezone?: string;
 }
 
@@ -60,6 +61,14 @@ function formatCount(n: number): string {
   return n.toString();
 }
 
+function formatBytes(n: number): string {
+  if (n >= 1024 ** 4) return `${(n / 1024 ** 4).toFixed(1)} TB`;
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n.toLocaleString()} B`;
+}
+
 function computeYTicks(maxVal: number): number[] {
   if (maxVal <= 0) return [0];
   // Nice tick values
@@ -88,11 +97,13 @@ export function TimeHistogram({
   filters,
   onTimeRangeChange,
   queryGen,
+  queryMode,
   timezone,
 }: TimeHistogramProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [buckets, setBuckets] = useState<HistogramBucket[]>([]);
+  const [metricMode, setMetricMode] = useState<'flows' | 'bytes'>('bytes');
   // Re-draw when theme changes
   const [themeKey, setThemeKey] = useState(0);
   useEffect(() => {
@@ -152,6 +163,7 @@ export function TimeHistogram({
         filters: realFilters,
         logic: 'and',
         buckets: 60,
+        bytes: metricMode === 'bytes',
       }),
       signal: controller.signal,
     }).then(async (response) => {
@@ -227,12 +239,18 @@ export function TimeHistogram({
       }
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [applyEvent]);
+  }, [applyEvent, metricMode]);
 
-  // Fetch only when queryGen changes (same trigger as the main query)
+  // Builder mode refreshes with the main query. In FQL mode the standard
+  // time-range picker is independent of the FQL text, so use its value
+  // directly to refresh the histogram when the picker changes.
   useEffect(() => {
     doFetch();
   }, [queryGen, doFetch]);
+
+  useEffect(() => {
+    if (queryMode === 'fql') doFetch();
+  }, [timeRange, queryMode, doFetch]);
 
   // Cleanup abort on unmount
   useEffect(() => {
@@ -323,7 +341,7 @@ export function TimeHistogram({
     ctx.textBaseline = 'middle';
     for (const tick of yTicks) {
       const y = PADDING_TOP + chartH - (tick / yMax) * chartH;
-      ctx.fillText(formatCount(tick), PADDING_LEFT - 6, y);
+      ctx.fillText(metricMode === 'bytes' ? formatBytes(tick) : formatCount(tick), PADDING_LEFT - 6, y);
     }
 
     // ── Bars ──────────────────────────────────────────────
@@ -392,8 +410,8 @@ export function TimeHistogram({
       const bucket = buckets[hoverIndex];
       if (bucket) {
         const timeStr = formatTooltipTime(bucket.timestamp, bucketDurationRef.current, tz);
-        const countStr = bucket.count.toLocaleString();
-        const lines = [timeStr, `${countStr} flows`];
+        const countStr = metricMode === 'bytes' ? formatBytes(bucket.count) : bucket.count.toLocaleString();
+        const lines = [timeStr, metricMode === 'bytes' ? countStr : `${countStr} flows`];
 
         ctx.font = '11px system-ui, sans-serif';
         const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width));
@@ -436,7 +454,7 @@ export function TimeHistogram({
         ctx.fillText(lines[1], tx + TOOLTIP_PADDING, ty + TOOLTIP_PADDING + 16);
       }
     }
-  }, [buckets, canvasWidth, hoverIndex, mousePos, brushStart, brushEnd, histLoading, tz, themeKey]);
+  }, [buckets, canvasWidth, hoverIndex, mousePos, brushStart, brushEnd, histLoading, tz, themeKey, metricMode]);
 
   // ── Mouse interaction helpers ─────────────────────────────
 
@@ -645,6 +663,10 @@ export function TimeHistogram({
 
   return (
     <div ref={containerRef} className="time-histogram">
+      <div className="time-histogram-toolbar" role="group" aria-label="Histogram metric">
+        <button type="button" className={metricMode === 'flows' ? 'active' : ''} aria-pressed={metricMode === 'flows'} onClick={() => setMetricMode('flows')}>Flows</button>
+        <button type="button" className={metricMode === 'bytes' ? 'active' : ''} aria-pressed={metricMode === 'bytes'} onClick={() => setMetricMode('bytes')}>Bytes</button>
+      </div>
       <canvas
         ref={canvasRef}
         className="time-histogram-canvas"
@@ -660,7 +682,9 @@ export function TimeHistogram({
       <div className="time-histogram-footer">
         <span className="time-histogram-total">
           {totalRows > 0
-            ? `~${totalRows.toLocaleString()} flows in selected range`
+            ? metricMode === 'bytes'
+              ? `~${formatBytes(totalRows)} transferred in selected range`
+              : `~${totalRows.toLocaleString()} flows in selected range`
             : histLoading
               ? 'Scanning\u2026'
               : '\u00A0'}

@@ -244,7 +244,8 @@ fn parse_request(req: QueryRequest) -> Result<ParsedRequest, (QueryError, std::t
                 .after_row_id
                 .as_deref()
                 .and_then(flowcus_storage::uuid7::parse_uuid_hex);
-            let cache_key = crate::state::QueryCache::cache_key(&fql.query, offset, limit);
+            let cache_key =
+                crate::state::QueryCache::cache_key(&fql.query, offset, limit, pinned_time);
 
             match flowcus_query::parse(&fql.query) {
                 Ok(query) => {
@@ -1650,6 +1651,9 @@ pub struct HistogramRequest {
     pub logic: flowcus_query::structured::FilterLogic,
     /// Target number of buckets (default 60).
     pub buckets: Option<u32>,
+    /// Sum octet counters instead of counting flow records.
+    #[serde(default)]
+    pub bytes: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -1754,7 +1758,7 @@ async fn stats_histogram(
     };
 
     // Build filter AST for the filtered histogram path.
-    let filter_query = if has_filters {
+    let filter_query = if has_filters || req.bytes {
         let filter_sq = flowcus_query::structured::StructuredQuery {
             time_range: req.time_range.clone(),
             filters: req.filters.clone(),
@@ -1767,6 +1771,7 @@ async fn stats_histogram(
     } else {
         None
     };
+    let bytes_mode = req.bytes;
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1);
 
@@ -1814,7 +1819,7 @@ async fn stats_histogram(
             // Filtered path: fast scan that only reads filter columns +
             // flowcusExportTime, evaluates filters, and directly buckets
             // matching rows. No JSON conversion or aggregation overhead.
-            executor.histogram_filtered(&query, time_start, time_end, bucket_ms, |partial| {
+            executor.histogram_filtered(&query, time_start, time_end, bucket_ms, bytes_mode, |partial| {
                 send_hist(&tx, partial, false);
             })
         } else {

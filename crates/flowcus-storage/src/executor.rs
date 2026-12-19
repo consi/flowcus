@@ -3609,6 +3609,7 @@ impl QueryExecutor {
         time_start: u64,
         time_end: u64,
         bucket_ms: u64,
+        bytes_mode: bool,
         mut on_progress: impl FnMut(&HistogramResult),
     ) -> std::io::Result<HistogramResult> {
         let table = Table::open(self.table_base.parent().unwrap_or(Path::new(".")), "flows")?;
@@ -3666,6 +3667,7 @@ impl QueryExecutor {
                     &bloom_lookups,
                     &bloom_list_lookups,
                     &filter_col_names,
+                    bytes_mode,
                 );
                 match result {
                     Ok((counts, rows)) if rows > 0 => Some((counts, rows)),
@@ -3731,6 +3733,7 @@ impl QueryExecutor {
         bloom_lookups: &[(String, Vec<u8>)],
         bloom_list_lookups: &[(String, Vec<Vec<u8>>)],
         filter_col_names: &[String],
+        bytes_mode: bool,
     ) -> std::io::Result<(Vec<u64>, u64)> {
         let num_buckets = bucket_starts.len();
         let mut counts = vec![0u64; num_buckets];
@@ -3869,6 +3872,37 @@ impl QueryExecutor {
             }
         }
 
+        // In byte mode, decode the flow octet counter. Prefer the standard
+        // delta counter; fall back to the total counter used by some exporters.
+        let byte_values = if bytes_mode {
+            let byte_column = if available_columns.iter().any(|name| name == "octetDeltaCount") {
+                Some("octetDeltaCount")
+            } else if available_columns.iter().any(|name| name == "octetTotalCount") {
+                Some("octetTotalCount")
+            } else {
+                None
+            };
+            byte_column.and_then(|name| {
+                let storage_type = col_types.get(name).copied().unwrap_or(StorageType::U64);
+                decode::decode_column(
+                    &part_dir.join("columns").join(format!("{name}.col")),
+                    storage_type,
+                ).ok()
+            })
+        } else {
+            None
+        };
+
+        let row_bytes = |row_idx: usize| -> u64 {
+            match &byte_values {
+                Some(ColumnBuffer::U64(v)) => v.get(row_idx).copied().unwrap_or(0),
+                Some(ColumnBuffer::U32(v)) => v.get(row_idx).copied().unwrap_or(0) as u64,
+                Some(ColumnBuffer::U16(v)) => v.get(row_idx).copied().unwrap_or(0) as u64,
+                Some(ColumnBuffer::U8(v)) => v.get(row_idx).copied().unwrap_or(0) as u64,
+                _ => 0,
+            }
+        };
+
         // Decode flowcusExportTime column for bucketing (now U64 milliseconds).
         let export_time_col = if !decoded.contains_key("flowcusExportTime") {
             let col_path = part_dir.join("columns/flowcusExportTime.col");
@@ -3917,10 +3951,11 @@ impl QueryExecutor {
                         if let Some(&ts) = time_values.get(row_idx) {
                             if ts >= win_start && ts < win_end {
                                 let bi = bucket_idx(bucket_starts, bucket_ms, ts);
+                                let value = if bytes_mode { row_bytes(row_idx) } else { 1 };
                                 if let Some(c) = counts.get_mut(bi) {
-                                    *c += 1;
+                                    *c += value;
                                 }
-                                total_matching += 1;
+                                total_matching += value;
                             }
                         }
                     }
@@ -3932,10 +3967,11 @@ impl QueryExecutor {
                     if let Some(&ts) = time_values.get(row_idx) {
                         if ts >= win_start && ts < win_end {
                             let bi = bucket_idx(bucket_starts, bucket_ms, ts);
+                            let value = if bytes_mode { row_bytes(row_idx) } else { 1 };
                             if let Some(c) = counts.get_mut(bi) {
-                                *c += 1;
+                                *c += value;
                             }
-                            total_matching += 1;
+                            total_matching += value;
                         }
                     }
                 }

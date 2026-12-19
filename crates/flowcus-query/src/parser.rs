@@ -1166,7 +1166,8 @@ impl Parser {
         let lower = text.to_ascii_lowercase();
         matches!(
             lower.as_str(),
-            "src" | "dst" | "ip" | "sport" | "dport" | "port" | "proto" | "not" | "flags" | "("
+            "src" | "dst" | "ip" | "sport" | "dport" | "port" | "proto" | "not" | "flags"
+                | "select" | "group" | "top" | "bottom" | "sort" | "limit" | "("
         ) || {
             // Any identifier followed by a comparison operator
             self.tokens.get(self.pos + 1).is_some_and(|t| {
@@ -1452,6 +1453,14 @@ mod tests {
             }
             _ => panic!("expected TopN aggregate"),
         }
+    }
+
+    #[test]
+    fn test_parse_group_by_without_time_range() {
+        let q = parse("group by src, sport, dst, dport, proto | sum(bytes), sum(packets), count()")
+            .unwrap();
+        assert_eq!(q.stages.len(), 1);
+        assert!(matches!(&q.stages[0], Stage::Aggregate(AggExpr::GroupBy { .. })));
     }
 
     #[test]
