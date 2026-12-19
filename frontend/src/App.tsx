@@ -34,12 +34,6 @@ import type { SchemaField } from './api';
 // Value coercion — convert user-friendly strings into JSON the backend expects
 // ---------------------------------------------------------------------------
 
-/** Detect an explicit FQL time range at the beginning of a query. */
-function hasExplicitFqlTimeRange(query: string): boolean {
-  const withoutLeadingComments = query.replace(/^(?:\s|#[^\n]*(?:\n|$))*/, '');
-  return /^(?:last\b|at\b|\(|\d{4}-\d{2}-\d{2}\b)/i.test(withoutLeadingComments);
-}
-
 /** Convert the global time picker range to absolute bounds for FQL requests. */
 function getFqlTimeBounds(range: StructuredTimeRange): { start: number; end: number } | undefined {
   if (range.type === 'absolute' && range.start && range.end) {
@@ -306,7 +300,7 @@ export function App() {
   const [appliedFqlQuery, setAppliedFqlQuery] = useState<string | undefined>(undefined);
   const [queryMode, setQueryMode] = useState<'builder' | 'fql'>('builder');
   const [fqlText, setFqlText] = useState(
-    '| where host 192.168.1.10 and port 80 | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()'
+    'where host 192.168.1.10 and port 80 | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()'
   );
 
   // Query state — initialized from URL params if present
@@ -468,14 +462,16 @@ export function App() {
     }
   }, [timeRange, filters]);
 
-  const lastFqlReq = useRef<{ query: string; timeRange: { start: number; end: number }; hasExplicitTimeRange: boolean } | null>(null);
+  const lastFqlReq = useRef<{ query: string; timeRange: { start: number; end: number } } | null>(null);
 
   const handleFqlExecute = useCallback(async () => {
-    const query = fqlText.trim();
-    if (!query) {
+    const trimmedQuery = fqlText.trim();
+    if (!trimmedQuery) {
       setQueryError({ error: 'Enter an FQL query' });
       return;
     }
+
+    const query = trimmedQuery.startsWith('|') ? trimmedQuery : `| ${trimmedQuery}`;
 
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
@@ -487,8 +483,7 @@ export function App() {
     lastStructuredReq.current = null;
 
     try {
-      const hasExplicitTimeRangeInQuery = hasExplicitFqlTimeRange(query);
-      const timeBounds = hasExplicitTimeRangeInQuery ? undefined : getFqlTimeBounds(timeRange);
+      const timeBounds = getFqlTimeBounds(timeRange);
       const res = await executeQuery(query, 0, 1000, timeBounds, controller.signal);
       if (controller.signal.aborted) return;
 
@@ -500,8 +495,7 @@ export function App() {
       setQueryGen((g) => g + 1);
       lastFqlReq.current = {
         query,
-        timeRange: res.time_range,
-        hasExplicitTimeRange: hasExplicitTimeRangeInQuery,
+        timeRange: timeBounds ?? res.time_range,
       };
       setPagination({
         offset: 0,
@@ -542,9 +536,8 @@ export function App() {
     }
   }, [handleExecute]);
 
-  // Auto-execute when the global time range changes.
-  // FQL queries with their own explicit range keep that range; queries without
-  // one are re-run with the selected picker range.
+  // Auto-execute when the global time range changes. The picker is the only
+  // source of the time window for both Builder and FQL.
   const prevTimeRange = useRef(timeRange);
   useEffect(() => {
     if (prevTimeRange.current === timeRange) return;
@@ -552,11 +545,8 @@ export function App() {
 
     if (queryMode === 'fql') {
       const previousQuery = lastFqlReq.current;
-      if (
-        !previousQuery ||
-        previousQuery.hasExplicitTimeRange ||
-        previousQuery.query !== fqlText.trim()
-      ) return;
+      const currentQuery = fqlText.trim().startsWith('|') ? fqlText.trim() : `| ${fqlText.trim()}`;
+      if (!previousQuery || previousQuery.query !== currentQuery) return;
 
       const timer = setTimeout(() => {
         handleFqlExecute();
@@ -606,7 +596,7 @@ export function App() {
           req.query,
           offset,
           pageLimit,
-          undefined,
+          req.timeRange,
           controller.signal,
         );
 
@@ -844,14 +834,14 @@ export function App() {
             <textarea
               className="fql-input"
               value={fqlText}
-              onChange={(e) => setFqlText(e.target.value)}
+              onChange={(e) => setFqlText(e.target.value.replace(/^\s*\|\s*/, ''))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
                   if (!loading) handleFqlExecute();
                 }
               }}
-              placeholder="last 24h | group by src, dst | sum(bytes)"
+              placeholder="where host 192.168.1.10 | group by src, dst | sum(bytes)"
               spellCheck={false}
               aria-label="FQL query"
             />

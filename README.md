@@ -65,26 +65,26 @@ Use WebUI to configure app. Settings are stored with flow data in `flowcus.setti
 
 ## FQL Query Examples
 
-Flowcus Query Language (FQL) lets you filter, select, aggregate, and sort flow records directly in the web UI. Enter a query in the **FQL** mode and click **Execute**. If you omit the time range, FQL uses the default `last 1h`.
+Flowcus Query Language (FQL) lets you filter, select, aggregate, and sort flow records directly in the web UI. Enter a query in **FQL** mode and click **Execute**. The time range is controlled exclusively by the time-range picker in the UI.
 
 ### Filter by IP address
 
 Match traffic where an address appears as either the source or destination:
 
 ```fql
-last 1h | where host 192.168.1.10
+where host 192.168.1.10
 ```
 
 The `host` shorthand is equivalent to `src 192.168.1.10 or dst 192.168.1.10`. It also accepts CIDR ranges:
 
 ```fql
-last 24h | where host 192.168.1.0/24
+where host 192.168.1.0/24
 ```
 
 To match only one direction, use `src` or `dst`:
 
 ```fql
-last 1h | where src 10.0.0.0/8 and dst 192.168.1.10
+where src 10.0.0.0/8 and dst 192.168.1.10
 ```
 
 ### Filter by port and protocol
@@ -92,13 +92,13 @@ last 1h | where src 10.0.0.0/8 and dst 192.168.1.10
 Match HTTPS traffic involving destination port 443:
 
 ```fql
-last 1h | where proto tcp and dport 443
+where proto tcp and dport 443
 ```
 
 Match either HTTP or HTTPS destination traffic:
 
 ```fql
-last 1h | where dport 80 or dport 443
+where dport 80 or dport 443
 ```
 
 The `port` field matches either source or destination port; `sport` and `dport` select a specific direction.
@@ -108,7 +108,7 @@ The `port` field matches either source or destination port; `sport` and `dport` 
 FQL supports `and`, `or`, and `not`:
 
 ```fql
-last 6h | where host 10.20.0.15 and proto tcp and not dport 22
+where host 10.20.0.15 and proto tcp and not dport 22
 ```
 
 ### Filter by counters
@@ -116,7 +116,7 @@ last 6h | where host 10.20.0.15 and proto tcp and not dport 22
 Numeric fields can be compared using `=`, `!=`, `>`, `>=`, `<`, and `<=`:
 
 ```fql
-last 1h | where bytes > 1M
+where bytes > 1M
 ```
 
 ### Aggregate traffic
@@ -124,7 +124,7 @@ last 1h | where bytes > 1M
 Group flows by endpoints and protocol, then calculate total bytes, packets, and flow count:
 
 ```fql
-last 24h | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()
+group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()
 ```
 
 ### Select fields
@@ -132,7 +132,7 @@ last 24h | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), co
 Return selected fields from matching flows:
 
 ```fql
-last 1h | where proto udp | select src, dst, sport, dport, bytes
+where proto udp | select src, dst, sport, dport, bytes
 ```
 
 ### Limit results
@@ -140,7 +140,7 @@ last 1h | where proto udp | select src, dst, sport, dport, bytes
 Limit the number of returned rows:
 
 ```fql
-last 1h | where host 192.168.1.10 | limit 100
+where host 192.168.1.10 | limit 100
 ```
 
 ## Development
