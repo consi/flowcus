@@ -3221,3 +3221,27 @@ html, body {
   cursor: pointer;
   font-size: 0.8rem;
 }
+
+
+/* Histogram metric selector */
+.time-histogram-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.time-histogram-toolbar button {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  padding: 2px 9px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.time-histogram-toolbar button.active {
+  background: var(--accent-light);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}

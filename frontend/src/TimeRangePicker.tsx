@@ -17,6 +17,7 @@ interface TimeRangePickerProps {
   onChange: (range: StructuredTimeRange) => void;
   refreshInterval: number;
   onRefreshIntervalChange: (seconds: number) => void;
+  refreshDisabled?: boolean;
 }
 
 const PRESETS: [string, string[]][] = [
@@ -96,7 +97,7 @@ function formatTimeRange(range: StructuredTimeRange): string {
   return 'Custom range';
 }
 
-export function TimeRangePicker({ value, onChange, refreshInterval, onRefreshIntervalChange }: TimeRangePickerProps) {
+export function TimeRangePicker({ value, onChange, refreshInterval, onRefreshIntervalChange, refreshDisabled = false }: TimeRangePickerProps) {
   const [open, setOpen] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
   const [mode, setMode] = useState<'relative' | 'absolute'>(value.type);
@@ -127,6 +128,11 @@ export function TimeRangePicker({ value, onChange, refreshInterval, onRefreshInt
       document.removeEventListener('keydown', handleKey);
     };
   }, [open]);
+
+  // Keep the selected interval, but close and pause its control in FQL mode.
+  useEffect(() => {
+    if (refreshDisabled) setRefreshOpen(false);
+  }, [refreshDisabled]);
 
   // Close refresh dropdown on outside click
   useEffect(() => {
@@ -312,9 +318,10 @@ export function TimeRangePicker({ value, onChange, refreshInterval, onRefreshInt
 
     <div className="refresh-picker" ref={refreshRef}>
       <button
-        className={`refresh-trigger${refreshInterval > 0 ? ' active' : ''}`}
+        className={`refresh-trigger${refreshInterval > 0 && !refreshDisabled ? ' active' : ''}${refreshDisabled && refreshInterval > 0 ? ' paused' : ''}`}
+        disabled={refreshDisabled}
         onClick={() => { setRefreshOpen(!refreshOpen); setOpen(false); }}
-        title={refreshInterval > 0 ? `Auto-refresh every ${activeRefresh?.label}` : 'Auto-refresh off'}
+        title={refreshDisabled ? 'Auto-refresh is paused in FQL mode' : refreshInterval > 0 ? `Auto-refresh every ${activeRefresh?.label}` : 'Auto-refresh off'}
       >
         <svg className="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
           <path d="M21 2v6h-6"/>

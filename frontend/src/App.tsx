@@ -34,6 +34,23 @@ import type { SchemaField } from './api';
 // Value coercion — convert user-friendly strings into JSON the backend expects
 // ---------------------------------------------------------------------------
 
+/** Convert the global time picker range to absolute bounds for FQL requests. */
+function getFqlTimeBounds(range: StructuredTimeRange): { start: number; end: number } | undefined {
+  if (range.type === 'absolute' && range.start && range.end) {
+    const start = new Date(range.start).getTime();
+    const end = new Date(range.end).getTime();
+    if (Number.isFinite(start) && Number.isFinite(end) && start < end) return { start, end };
+  }
+  if (range.type === 'relative' && range.duration) {
+    const durationMs = parseDurationMs(range.duration);
+    if (durationMs !== null && durationMs > 0) {
+      const end = Date.now();
+      return { start: end - durationMs, end };
+    }
+  }
+  return undefined;
+}
+
 /** Parse a human-readable duration string to milliseconds. Returns null if not a duration. */
 function parseDurationMs(s: string): number | null {
   const m = s.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)$/i);
@@ -280,9 +297,10 @@ export function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [queryGen, setQueryGen] = useState(0);
+  const [appliedFqlQuery, setAppliedFqlQuery] = useState<string | undefined>(undefined);
   const [queryMode, setQueryMode] = useState<'builder' | 'fql'>('builder');
   const [fqlText, setFqlText] = useState(
-    'last 24h | group by src, sport, dst, dport, proto | sum(bytes), sum(packets), count()'
+    'where host 192.168.1.10 and port 80 | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()'
   );
 
   // Query state — initialized from URL params if present
@@ -403,6 +421,7 @@ export function App() {
     setQueryError(null);
     setSelectedRow(null);
     setQueryGen((g) => g + 1);
+    setAppliedFqlQuery(undefined);
     lastStructuredReq.current = req;
 
     try {
@@ -446,11 +465,13 @@ export function App() {
   const lastFqlReq = useRef<{ query: string; timeRange: { start: number; end: number } } | null>(null);
 
   const handleFqlExecute = useCallback(async () => {
-    const query = fqlText.trim();
-    if (!query) {
+    const trimmedQuery = fqlText.trim();
+    if (!trimmedQuery) {
       setQueryError({ error: 'Enter an FQL query' });
       return;
     }
+
+    const query = trimmedQuery.startsWith('|') ? trimmedQuery : `| ${trimmedQuery}`;
 
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
@@ -459,20 +480,22 @@ export function App() {
     setLoading(true);
     setQueryError(null);
     setSelectedRow(null);
-    setQueryGen((g) => g + 1);
     lastStructuredReq.current = null;
 
     try {
-      const res = await executeQuery(query, 0, 1000, undefined, controller.signal);
+      const timeBounds = getFqlTimeBounds(timeRange);
+      const res = await executeQuery(query, 0, 1000, timeBounds, controller.signal);
       if (controller.signal.aborted) return;
 
       setColumns(res.columns);
       setAllRows(res.rows);
       setStats(res.stats);
       setExplain(null);
+      setAppliedFqlQuery(query);
+      setQueryGen((g) => g + 1);
       lastFqlReq.current = {
         query,
-        timeRange: res.time_range,
+        timeRange: timeBounds ?? res.time_range,
       };
       setPagination({
         offset: 0,
@@ -490,7 +513,7 @@ export function App() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [fqlText]);
+  }, [fqlText, timeRange]);
 
   const handleCancel = useCallback(() => {
     if (abortRef.current) {
@@ -513,30 +536,38 @@ export function App() {
     }
   }, [handleExecute]);
 
-  // Auto-execute when time range changes (from picker or histogram),
-  // debounced to avoid rapid re-queries during interaction.
+  // Auto-execute when the global time range changes. The picker is the only
+  // source of the time window for both Builder and FQL.
   const prevTimeRange = useRef(timeRange);
   useEffect(() => {
-    // FQL queries manage their own time range.
-    if (queryMode !== 'builder') return;
-
-    // Skip if this is the initial render (handled above)
     if (prevTimeRange.current === timeRange) return;
     prevTimeRange.current = timeRange;
 
-    // Histogram changes fire immediately (no debounce needed)
+    if (queryMode === 'fql') {
+      const previousQuery = lastFqlReq.current;
+      const currentQuery = fqlText.trim().startsWith('|') ? fqlText.trim() : `| ${fqlText.trim()}`;
+      if (!previousQuery || previousQuery.query !== currentQuery) return;
+
+      const timer = setTimeout(() => {
+        handleFqlExecute();
+      }, histogramChanged.current ? 0 : 400);
+      histogramChanged.current = false;
+      return () => clearTimeout(timer);
+    }
+
+    if (queryMode !== 'builder') return;
+
     if (histogramChanged.current) {
       histogramChanged.current = false;
       handleExecute();
       return;
     }
 
-    // Picker changes are debounced
     const timer = setTimeout(() => {
       handleExecute();
     }, 400);
     return () => clearTimeout(timer);
-  }, [timeRange, handleExecute, queryMode]);
+  }, [timeRange, handleExecute, handleFqlExecute, queryMode, fqlText]);
 
   // Auto-refresh timer
   useEffect(() => {
@@ -565,7 +596,7 @@ export function App() {
           req.query,
           offset,
           pageLimit,
-          undefined,
+          req.timeRange,
           controller.signal,
         );
 
@@ -751,6 +782,7 @@ export function App() {
             onChange={setTimeRange}
             refreshInterval={refreshInterval}
             onRefreshIntervalChange={setRefreshInterval}
+            refreshDisabled={queryMode === 'fql'}
           />
 
           <select
@@ -768,13 +800,21 @@ export function App() {
         <div className="query-mode-switch">
           <button
             className={queryMode === 'builder' ? 'active' : ''}
-            onClick={() => setQueryMode('builder')}
+            onClick={() => {
+              if (queryMode === 'builder') return;
+              setQueryMode('builder');
+              handleExecute();
+            }}
           >
             Builder
           </button>
           <button
             className={queryMode === 'fql' ? 'active' : ''}
-            onClick={() => setQueryMode('fql')}
+            onClick={() => {
+              if (queryMode === 'fql') return;
+              setQueryMode('fql');
+              handleFqlExecute();
+            }}
           >
             FQL
           </button>
@@ -794,14 +834,14 @@ export function App() {
             <textarea
               className="fql-input"
               value={fqlText}
-              onChange={(e) => setFqlText(e.target.value)}
+              onChange={(e) => setFqlText(e.target.value.replace(/^\s*\|\s*/, ''))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
                   if (!loading) handleFqlExecute();
                 }
               }}
-              placeholder="last 24h | group by src, dst | sum(bytes)"
+              placeholder="where host 192.168.1.10 | group by src, dst | sum(bytes)"
               spellCheck={false}
               aria-label="FQL query"
             />
@@ -886,9 +926,11 @@ export function App() {
         )}
         <TimeHistogram
           timeRange={timeRange}
-          filters={filters.map(f => coerceFilterValue(f, schema))}
+          filters={queryMode === 'builder' ? filters.map(f => coerceFilterValue(f, schema)) : []}
           onTimeRangeChange={handleHistogramTimeChange}
           queryGen={queryGen}
+          queryMode={queryMode}
+          fqlQuery={queryMode === 'fql' ? appliedFqlQuery : undefined}
           timezone={timezone}
         />
       </section>
