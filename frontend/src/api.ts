@@ -1,3 +1,4 @@
+import { API_BASE } from './apiBase';
 /** API client functions for Flowcus backend. */
 
 export interface ServerInfo {
@@ -66,13 +67,13 @@ export interface FieldInfo {
 }
 
 export async function fetchInfo(): Promise<ServerInfo> {
-  const res = await fetch('/api/info');
+  const res = await fetch(`${API_BASE}/info`);
   if (!res.ok) throw new Error(`Server info failed: ${res.status}`);
   return res.json();
 }
 
 export async function fetchHealth(): Promise<{ status: string }> {
-  const res = await fetch('/api/health');
+  const res = await fetch(`${API_BASE}/health`);
   if (!res.ok) throw new Error(`Health check failed: ${res.status}`);
   return res.json();
 }
@@ -82,16 +83,18 @@ export async function executeQuery(
   offset?: number,
   limit?: number,
   timeRange?: TimeRangeBounds,
+  signal?: AbortSignal,
 ): Promise<QueryResult> {
   const body: Record<string, unknown> = { query, offset, limit };
   if (timeRange) {
     body.time_start = timeRange.start;
     body.time_end = timeRange.end;
   }
-  const res = await fetch('/api/query', {
+  const res = await fetch(`${API_BASE}/query`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
@@ -101,7 +104,7 @@ export async function executeQuery(
 }
 
 export async function fetchFields(): Promise<FieldInfo[]> {
-  const res = await fetch('/api/query/fields');
+  const res = await fetch(`${API_BASE}/query/fields`);
   if (!res.ok) throw new Error(`Fetch fields failed: ${res.status}`);
   return res.json();
 }
@@ -114,7 +117,7 @@ export interface InterfaceInfo {
 }
 
 export async function fetchInterfaces(): Promise<InterfaceInfo[]> {
-  const res = await fetch('/api/interfaces');
+  const res = await fetch(`${API_BASE}/interfaces`);
   if (!res.ok) return [];
   return res.json().then(d => d.interfaces ?? []).catch(() => []);
 }
@@ -167,7 +170,7 @@ export interface SchemaResponse {
 export async function executeStructuredQuery(
   req: StructuredQueryRequest,
 ): Promise<QueryResult> {
-  const res = await fetch('/api/query', {
+  const res = await fetch(`${API_BASE}/query`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -185,7 +188,7 @@ export interface RowDetailResult {
 }
 
 export async function fetchRowDetail(rowId: string): Promise<RowDetailResult> {
-  const res = await fetch(`/api/query/row/${encodeURIComponent(rowId)}`);
+  const res = await fetch(`${API_BASE}/query/row/${encodeURIComponent(rowId)}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw err;
@@ -218,7 +221,7 @@ export interface HistogramRequest {
 export async function fetchHistogram(
   req: HistogramRequest,
 ): Promise<HistogramResponse> {
-  const res = await fetch('/api/stats/histogram', {
+  const res = await fetch(`${API_BASE}/stats/histogram`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -231,7 +234,7 @@ export async function fetchHistogram(
 }
 
 export async function fetchQuerySchema(): Promise<SchemaResponse> {
-  const res = await fetch('/api/query/schema');
+  const res = await fetch(`${API_BASE}/query/schema`);
   if (!res.ok) throw new Error(`Fetch schema failed: ${res.status}`);
   return res.json();
 }
@@ -283,25 +286,25 @@ export interface SettingsSaveResponse {
 }
 
 export async function fetchSettings(): Promise<Record<string, Record<string, unknown>>> {
-  const res = await fetch('/api/settings');
+  const res = await fetch(`${API_BASE}/settings`);
   if (!res.ok) throw new Error(`Failed to fetch settings: ${res.status}`);
   return res.json();
 }
 
 export async function fetchSettingsSchema(): Promise<SettingsSchema> {
-  const res = await fetch('/api/settings/schema');
+  const res = await fetch(`${API_BASE}/settings/schema`);
   if (!res.ok) throw new Error(`Failed to fetch settings schema: ${res.status}`);
   return res.json();
 }
 
 export async function fetchSettingsDefaults(): Promise<Record<string, Record<string, unknown>>> {
-  const res = await fetch('/api/settings/defaults');
+  const res = await fetch(`${API_BASE}/settings/defaults`);
   if (!res.ok) throw new Error(`Failed to fetch settings defaults: ${res.status}`);
   return res.json();
 }
 
 export async function saveSettings(config: Record<string, Record<string, unknown>>): Promise<SettingsSaveResponse> {
-  const res = await fetch('/api/settings', {
+  const res = await fetch(`${API_BASE}/settings`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -314,7 +317,7 @@ export async function saveSettings(config: Record<string, Record<string, unknown
 }
 
 export async function validateSettings(config: Record<string, Record<string, unknown>>): Promise<SettingsValidation> {
-  const res = await fetch('/api/settings/validate', {
+  const res = await fetch(`${API_BASE}/settings/validate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -324,7 +327,7 @@ export async function validateSettings(config: Record<string, Record<string, unk
 }
 
 export async function restartServer(): Promise<void> {
-  await fetch('/api/restart', { method: 'POST' });
+  await fetch(`${API_BASE}/restart`, { method: 'POST' });
 }
 
 // --- Health Stats API ---
@@ -351,7 +354,7 @@ export interface HealthStats {
 }
 
 export async function fetchHealthStats(): Promise<HealthStats> {
-  const res = await fetch('/api/health/stats');
+  const res = await fetch(`${API_BASE}/health/stats`);
   if (!res.ok) throw new Error(`Health stats failed: ${res.status}`);
   return res.json();
 }

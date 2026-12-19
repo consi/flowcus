@@ -24,7 +24,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -210,7 +209,7 @@ async fn run_coordinator(
     part_locks: crate::part_locks::PartLocks,
 ) {
     // Recover any merges that were interrupted by a previous crash/restart.
-    recover_interrupted_merges(&table_base);
+    recover_interrupted_merges(&table_base, &part_locks);
 
     let queue = Arc::new(std::sync::Mutex::new(MergeQueue::new()));
     let seq = Arc::new(AtomicU32::new(1));
@@ -571,8 +570,12 @@ fn discover_parts(hour_dir: &Path, queue: &MergeQueue) -> std::io::Result<Vec<Pa
         {
             let path = entry.path();
 
-            // Skip parts in active merge jobs
-            if queue.is_source_active(&path) || generation >= MAX_GENERATION {
+            // A target with a durable merge journal is awaiting recovery.
+            // Do not schedule it as a new source until recovery completes.
+            if path.join(".merging").exists()
+                || queue.is_source_active(&path)
+                || generation >= MAX_GENERATION
+            {
                 continue;
             }
 
@@ -768,16 +771,31 @@ fn execute_merge(
         .merge_columns_processed
         .fetch_add(columns_processed, Ordering::Relaxed);
 
+    // Publish the recovery journal inside the invisible staging directory.
+    // PartWriter::finish atomically renames this directory, so the target is
+    // never visible to queries without its journal.
+    let source_paths: Vec<PathBuf> =
+        job.sources.iter().map(|source| source.path.clone()).collect();
+    writer.write_merge_journal(&source_paths)?;
+
     // Phase 3: Finalize — write metadata, fsync, atomic rename.
     let mut final_metadata = metadata;
     final_metadata.disk_bytes = disk_bytes;
     let new_part_dir = writer.finish(&final_metadata)?;
 
-    // Verify the new part was written correctly
-    let verify = part::read_meta_bin(&new_part_dir.join("meta.bin"))?;
+    // Verify the new part before deleting any source. If verification fails,
+    // remove the still-hidden target and leave every source untouched.
+    let verify = match part::read_meta_bin(&new_part_dir.join("meta.bin")) {
+        Ok(verify) => verify,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&new_part_dir);
+            return Err(error);
+        }
+    };
     if verify.row_count != total_rows {
+        let _ = fs::remove_dir_all(&new_part_dir);
         return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
+            std::io::ErrorKind::InvalidData,
             format!(
                 "Merge verification failed: expected {} rows, got {}",
                 total_rows, verify.row_count
@@ -1149,59 +1167,55 @@ fn commit_merge(
     sources: &[PartEntry],
     part_locks: &crate::part_locks::PartLocks,
 ) -> std::io::Result<()> {
-    // Fsync the new part directory so the data is durable before source deletion.
-    fsync_dir(new_part_dir)?;
-
-    // Hold a write lock on the new part so queries don't read it while the
-    // .merging marker is still present.
-    let _new_part_lock = part_locks.with_write(new_part_dir, || {
-        // Write crash-recovery journal listing source parts.
+    // The .merging journal was durably written in the invisible staging
+    // directory before its atomic rename. Queries skip this target until the
+    // journal is removed.
+    let target_result = part_locks.with_write(new_part_dir, || -> std::io::Result<()> {
         let marker_path = new_part_dir.join(".merging");
-        {
-            let mut f = fs::File::create(&marker_path)?;
+        if !marker_path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Merged target is missing its recovery journal",
+            ));
+        }
+
+        // Acquire every source lock before deleting any source. A timeout
+        // leaves the durable journal in place; startup recovery will finish
+        // the deletion. Never bypass a failed lock.
+        let source_paths: Vec<PathBuf> =
+            sources.iter().map(|source| source.path.clone()).collect();
+        let deleted = part_locks.with_write_many(&source_paths, || -> std::io::Result<()> {
             for source in sources {
-                writeln!(f, "{}", source.path.display())?;
-            }
-            f.sync_all()?;
-        }
-        fsync_dir(new_part_dir)?;
-
-        // Delete source parts with write locks.
-        for source in sources {
-            let deleted = part_locks.with_write(&source.path, || part::remove_part(&source.path));
-            match deleted {
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    warn!(
-                        error = %e,
-                        path = %source.path.display(),
-                        "Failed to remove source part after merge"
-                    );
-                }
-                None => {
-                    warn!(
-                        path = %source.path.display(),
-                        "Lock timeout removing source part, forcing removal"
-                    );
-                    if let Err(e) = part::remove_part(&source.path) {
-                        warn!(error = %e, "Forced removal also failed");
-                    }
+                match part::remove_part(&source.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
             }
-        }
+            Ok(())
+        });
 
-        // All sources removed — delete the marker.
-        if let Err(e) = fs::remove_file(&marker_path) {
-            warn!(
-                error = %e,
-                path = %marker_path.display(),
-                "Failed to remove .merging marker"
-            );
+        match deleted {
+            Some(Ok(())) => {
+                fs::remove_file(&marker_path)?;
+                fsync_dir(new_part_dir)?;
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Timed out acquiring all source part locks; merge journal retained for recovery",
+            )),
         }
-        Ok::<(), std::io::Error>(())
     });
 
-    Ok(())
+    match target_result {
+        Some(result) => result,
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Timed out acquiring merged target part lock; merge journal retained for recovery",
+        )),
+    }
 }
 
 /// Fsync a directory to ensure its entries are durable on disk.
@@ -1214,74 +1228,62 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 // Crash recovery
 // ---------------------------------------------------------------------------
 
-/// Recover any merges that were interrupted by a crash.
+/// Recover merges interrupted after their durable journal was published.
 ///
-/// Scans all part directories under `table_base` for `.merging` marker files.
-/// Each marker contains the list of source part paths (one per line) that were
-/// being merged into the part that contains the marker.
-///
-/// Recovery logic:
-/// - If any listed source path still exists on disk, the merge was not committed
-///   (sources were not yet deleted), so the new (duplicate) merged part is removed.
-/// - If none of the listed source paths exist, the merge was committed (all
-///   sources deleted) and only the marker cleanup was missed, so we just remove
-///   the marker.
-pub fn recover_interrupted_merges(table_base: &Path) {
-    // Walk up to 3 levels: table_base / hour_dir / part_dir / .merging
+/// The merged target is complete before its journal is written. Therefore
+/// recovery must finish deleting the listed sources, never roll the target
+/// back merely because some source directories still exist. This is safe
+/// across crashes during sequential source removal: deleting an already
+/// absent source is treated as success.
+pub fn recover_interrupted_merges(table_base: &Path, part_locks: &crate::part_locks::PartLocks) {
     let Ok(year_entries) = fs::read_dir(table_base) else {
         return;
     };
 
-    let mut markers: Vec<PathBuf> = Vec::new();
-
-    // Traverse: year/month/day/hour/part/.merging
-    for y in year_entries.flatten() {
-        if !y.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+    let mut markers = Vec::new();
+    for year in year_entries.flatten() {
+        if !year.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
             continue;
         }
-        let Ok(month_entries) = fs::read_dir(y.path()) else {
+        let Ok(month_entries) = fs::read_dir(year.path()) else {
             continue;
         };
-        for m in month_entries.flatten() {
-            if !m.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+        for month in month_entries.flatten() {
+            if !month.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 continue;
             }
-            let Ok(day_entries) = fs::read_dir(m.path()) else {
+            let Ok(day_entries) = fs::read_dir(month.path()) else {
                 continue;
             };
-            for d in day_entries.flatten() {
-                if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            for day in day_entries.flatten() {
+                if !day.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     continue;
                 }
-                let Ok(hour_entries) = fs::read_dir(d.path()) else {
+                let Ok(hour_entries) = fs::read_dir(day.path()) else {
                     continue;
                 };
-                for h in hour_entries.flatten() {
-                    if !h.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                for hour in hour_entries.flatten() {
+                    if !hour.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                         continue;
                     }
-                    let Ok(part_entries) = fs::read_dir(h.path()) else {
+                    let Ok(part_entries) = fs::read_dir(hour.path()) else {
                         continue;
                     };
-                    for p in part_entries.flatten() {
-                        if !p.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    for part_entry in part_entries.flatten() {
+                        if !part_entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                             continue;
                         }
-                        let name = p.file_name();
-                        let name_str = name.to_string_lossy();
-                        // Clean up leftover staging dirs from crashed writes
-                        if name_str.ends_with(".staging") {
-                            info!(path = %p.path().display(), "Removing leftover staging directory");
-                            let _ = fs::remove_dir_all(p.path());
+                        let part_path = part_entry.path();
+                        let name = part_entry.file_name();
+                        let name = name.to_string_lossy();
+
+                        if name.ends_with(".staging") || name.ends_with(".inprogress") {
+                            warn!(path = %part_path.display(), "Removing incomplete merge artifact from previous run");
+                            let _ = fs::remove_dir_all(&part_path);
                             continue;
                         }
-                        // Clean up leftover in-progress dirs from crashed merges.
-                        if name_str.ends_with(".inprogress") {
-                            warn!(path = %p.path().display(), "Removing incomplete merge artifact from previous run");
-                            let _ = fs::remove_dir_all(p.path());
-                            continue;
-                        }
-                        let marker = p.path().join(".merging");
+
+                        let marker = part_path.join(".merging");
                         if marker.exists() {
                             markers.push(marker);
                         }
@@ -1291,60 +1293,63 @@ pub fn recover_interrupted_merges(table_base: &Path) {
         }
     }
 
-    if markers.is_empty() {
-        return;
-    }
-
-    info!(
-        count = markers.len(),
-        "Found interrupted merges, running recovery"
-    );
-
     for marker in markers {
-        let part_dir = marker.parent().unwrap().to_path_buf();
+        let target_dir = marker.parent().unwrap_or(table_base);
         let content = match fs::read_to_string(&marker) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    marker = %marker.display(),
-                    "Cannot read .merging marker, skipping"
-                );
+            Ok(content) => content,
+            Err(error) => {
+                warn!(error = %error, marker = %marker.display(), "Cannot read merge journal; preserving target and sources");
                 continue;
             }
         };
 
-        let source_paths: Vec<PathBuf> = content
-            .lines()
-            .filter(|l| !l.is_empty())
+        let mut lines = content.lines();
+        let first = lines.next().unwrap_or_default();
+        let source_lines = if first == "FLOWCUS_MERGE_V1" {
+            lines.collect::<Vec<_>>()
+        } else {
+            // Legacy journals contained only source paths, one per line.
+            // Their target was also fully written before this file was
+            // created, so completing the listed deletions is safe.
+            content.lines().collect::<Vec<_>>()
+        };
+
+        let source_paths: Vec<PathBuf> = source_lines
+            .into_iter()
+            .filter(|line| !line.is_empty())
             .map(PathBuf::from)
+            .filter(|source| source.as_path() != target_dir)
             .collect();
 
-        let any_source_exists = source_paths.iter().any(|p| p.exists());
+        // Recovery can run while the HTTP server is already accepting
+        // queries. Use the same locks as normal query/merge paths.
+        let recovered = part_locks.with_write(target_dir, || {
+            part_locks.with_write_many(&source_paths, || -> std::io::Result<()> {
+                for source in &source_paths {
+                    match fs::remove_dir_all(source) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                fs::remove_file(&marker)?;
+                fsync_dir(target_dir)?;
+                Ok(())
+            })
+        });
 
-        if any_source_exists {
-            warn!(
-                part = %part_dir.display(),
-                "Interrupted merge: sources still exist, removing incomplete merged part"
-            );
-            if let Err(e) = fs::remove_dir_all(&part_dir) {
-                warn!(
-                    error = %e,
-                    part = %part_dir.display(),
-                    "Failed to remove incomplete merged part during recovery"
-                );
+        match recovered {
+            Some(Some(Ok(()))) => {
+                info!(part = %target_dir.display(), "Completed interrupted merge recovery");
             }
-        } else {
-            warn!(
-                part = %part_dir.display(),
-                "Interrupted merge: sources already removed, cleaning up marker"
-            );
-            if let Err(e) = fs::remove_file(&marker) {
-                warn!(
-                    error = %e,
-                    marker = %marker.display(),
-                    "Failed to remove .merging marker during recovery"
-                );
+            Some(Some(Err(error))) => {
+                warn!(error = %error, part = %target_dir.display(), "Merge recovery failed; journal retained for retry");
+            }
+            Some(None) => {
+                warn!(part = %target_dir.display(), "Timed out acquiring source locks during recovery; journal retained");
+            }
+            None => {
+                warn!(part = %target_dir.display(), "Timed out acquiring target lock during recovery; journal retained");
             }
         }
     }
@@ -2234,6 +2239,44 @@ mod tests {
     fn queue_empty_returns_none() {
         let mut q = MergeQueue::new();
         assert!(q.dequeue_highest_priority().is_none());
+    }
+
+    #[test]
+    fn recovery_finishes_partial_source_deletion_without_removing_target() {
+        let root = std::env::temp_dir().join(format!(
+            "flowcus_merge_recovery_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let hour = root.join("2026/12/18/15");
+        let target = hour.join("2_00001_1766070000000_1766073599000_000003");
+        let removed_source = hour.join("2_00000_1766070000000_1766073599000_000001");
+        let remaining_source = hour.join("2_00000_1766070000000_1766073599000_000002");
+
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&remaining_source).unwrap();
+        fs::write(target.join("meta.bin"), b"complete merged target").unwrap();
+        fs::write(remaining_source.join("meta.bin"), b"source").unwrap();
+
+        // Simulate a crash after one source was already removed.
+        let journal = target.join(".merging");
+        fs::write(
+            &journal,
+            format!(
+                "FLOWCUS_MERGE_V1\n{}\n{}\n",
+                removed_source.display(),
+                remaining_source.display()
+            ),
+        )
+        .unwrap();
+
+        recover_interrupted_merges(&root, &crate::part_locks::PartLocks::new());
+
+        assert!(target.join("meta.bin").exists(), "merged target must survive");
+        assert!(!journal.exists(), "completed journal should be removed");
+        assert!(!remaining_source.exists(), "remaining source should be removed");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn make_entry(path: &str) -> PartEntry {

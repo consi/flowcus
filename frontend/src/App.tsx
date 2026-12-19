@@ -12,6 +12,7 @@ import { ExportModal } from './ExportModal';
 import { TimeHistogram } from './TimeHistogram';
 import {
   executeStructuredQuery,
+  executeQuery,
   fetchInfo,
   fetchInterfaces,
   fetchQuerySchema,
@@ -32,6 +33,23 @@ import type { SchemaField } from './api';
 // ---------------------------------------------------------------------------
 // Value coercion — convert user-friendly strings into JSON the backend expects
 // ---------------------------------------------------------------------------
+
+/** Convert the global time picker range to absolute bounds for FQL requests. */
+function getFqlTimeBounds(range: StructuredTimeRange): { start: number; end: number } | undefined {
+  if (range.type === 'absolute' && range.start && range.end) {
+    const start = new Date(range.start).getTime();
+    const end = new Date(range.end).getTime();
+    if (Number.isFinite(start) && Number.isFinite(end) && start < end) return { start, end };
+  }
+  if (range.type === 'relative' && range.duration) {
+    const durationMs = parseDurationMs(range.duration);
+    if (durationMs !== null && durationMs > 0) {
+      const end = Date.now();
+      return { start: end - durationMs, end };
+    }
+  }
+  return undefined;
+}
 
 /** Parse a human-readable duration string to milliseconds. Returns null if not a duration. */
 function parseDurationMs(s: string): number | null {
@@ -279,6 +297,11 @@ export function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [queryGen, setQueryGen] = useState(0);
+  const [appliedFqlQuery, setAppliedFqlQuery] = useState<string | undefined>(undefined);
+  const [queryMode, setQueryMode] = useState<'builder' | 'fql'>('builder');
+  const [fqlText, setFqlText] = useState(
+    'where host 192.168.1.10 and port 80 | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()'
+  );
 
   // Query state — initialized from URL params if present
   const [timeRange, setTimeRange] = useState<StructuredTimeRange>(
@@ -398,6 +421,7 @@ export function App() {
     setQueryError(null);
     setSelectedRow(null);
     setQueryGen((g) => g + 1);
+    setAppliedFqlQuery(undefined);
     lastStructuredReq.current = req;
 
     try {
@@ -438,6 +462,59 @@ export function App() {
     }
   }, [timeRange, filters]);
 
+  const lastFqlReq = useRef<{ query: string; timeRange: { start: number; end: number } } | null>(null);
+
+  const handleFqlExecute = useCallback(async () => {
+    const trimmedQuery = fqlText.trim();
+    if (!trimmedQuery) {
+      setQueryError({ error: 'Enter an FQL query' });
+      return;
+    }
+
+    const query = trimmedQuery.startsWith('|') ? trimmedQuery : `| ${trimmedQuery}`;
+
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setLoading(true);
+    setQueryError(null);
+    setSelectedRow(null);
+    lastStructuredReq.current = null;
+
+    try {
+      const timeBounds = getFqlTimeBounds(timeRange);
+      const res = await executeQuery(query, 0, 1000, timeBounds, controller.signal);
+      if (controller.signal.aborted) return;
+
+      setColumns(res.columns);
+      setAllRows(res.rows);
+      setStats(res.stats);
+      setExplain(null);
+      setAppliedFqlQuery(query);
+      setQueryGen((g) => g + 1);
+      lastFqlReq.current = {
+        query,
+        timeRange: timeBounds ?? res.time_range,
+      };
+      setPagination({
+        offset: 0,
+        limit: res.pagination.limit,
+        total: res.pagination.total,
+        has_more: res.pagination.has_more,
+      });
+    } catch (err: unknown) {
+      if (controller.signal.aborted) return;
+      if (err && typeof err === 'object' && 'error' in err) {
+        setQueryError(err as QueryError);
+      } else {
+        setQueryError({ error: err instanceof Error ? err.message : 'Unknown error' });
+      }
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }, [fqlText, timeRange]);
+
   const handleCancel = useCallback(() => {
     if (abortRef.current) {
       abortRef.current.abort();
@@ -459,38 +536,102 @@ export function App() {
     }
   }, [handleExecute]);
 
-  // Auto-execute when time range changes (from picker or histogram),
-  // debounced to avoid rapid re-queries during interaction.
+  // Auto-execute when the global time range changes. The picker is the only
+  // source of the time window for both Builder and FQL.
   const prevTimeRange = useRef(timeRange);
   useEffect(() => {
-    // Skip if this is the initial render (handled above)
     if (prevTimeRange.current === timeRange) return;
     prevTimeRange.current = timeRange;
 
-    // Histogram changes fire immediately (no debounce needed)
+    if (queryMode === 'fql') {
+      const previousQuery = lastFqlReq.current;
+      const currentQuery = fqlText.trim().startsWith('|') ? fqlText.trim() : `| ${fqlText.trim()}`;
+      if (!previousQuery || previousQuery.query !== currentQuery) return;
+
+      const timer = setTimeout(() => {
+        handleFqlExecute();
+      }, histogramChanged.current ? 0 : 400);
+      histogramChanged.current = false;
+      return () => clearTimeout(timer);
+    }
+
+    if (queryMode !== 'builder') return;
+
     if (histogramChanged.current) {
       histogramChanged.current = false;
       handleExecute();
       return;
     }
 
-    // Picker changes are debounced
     const timer = setTimeout(() => {
       handleExecute();
     }, 400);
     return () => clearTimeout(timer);
-  }, [timeRange, handleExecute]);
+  }, [timeRange, handleExecute, handleFqlExecute, queryMode, fqlText]);
 
   // Auto-refresh timer
   useEffect(() => {
-    if (refreshInterval <= 0) return;
+    if (queryMode !== 'builder' || refreshInterval <= 0) return;
     const timer = setInterval(() => {
       handleExecute();
     }, refreshInterval * 1000);
     return () => clearInterval(timer);
-  }, [refreshInterval, handleExecute]);
+  }, [refreshInterval, handleExecute, queryMode]);
 
   const loadMore = useCallback(async () => {
+    if (queryMode === 'fql') {
+      const req = lastFqlReq.current;
+      if (!pagination?.has_more || loadingMore || !req) return;
+
+      const offset = allRows.length;
+      const pageLimit = pagination.limit;
+      const controller = new AbortController();
+
+      if (abortRef.current) abortRef.current.abort();
+      abortRef.current = controller;
+      setLoadingMore(true);
+
+      try {
+        const res = await executeQuery(
+          req.query,
+          offset,
+          pageLimit,
+          req.timeRange,
+          controller.signal,
+        );
+
+        if (controller.signal.aborted) return;
+
+        if (res.rows.length === 0) {
+          setPagination((prev) => prev ? { ...prev, has_more: false } : prev);
+          return;
+        }
+
+        setAllRows((prev) => [...prev, ...res.rows]);
+        setPagination({
+          offset: offset + res.rows.length,
+          limit: res.pagination.limit,
+          total: res.pagination.total,
+          has_more: res.pagination.has_more,
+        });
+        setStats(res.stats);
+      } catch (err: unknown) {
+        if (!controller.signal.aborted) {
+          if (err && typeof err === 'object' && 'error' in err) {
+            setQueryError(err as QueryError);
+          } else {
+            setQueryError({
+              error: err instanceof Error ? err.message : 'Unknown error',
+            });
+          }
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setLoadingMore(false);
+      }
+      return;
+    }
+
     if (!pagination?.has_more || loadingMore || !lastStructuredReq.current) return;
 
     const pageLimit = pagination.limit;
@@ -538,7 +679,7 @@ export function App() {
     } finally {
       setLoadingMore(false);
     }
-  }, [pagination, loadingMore, columns]);
+  }, [pagination, loadingMore, columns, queryMode, allRows.length]);
 
   const handleRowSelect = useCallback((index: number) => {
     setSelectedRow(index);
@@ -556,12 +697,13 @@ export function App() {
 
   // Resolve visible column names for export modal
   const resolvedVisibleColumns = useMemo(() => {
+    if (queryMode === 'fql') return columns.map((c) => c.name);
     if (visibleColumns && visibleColumns.length > 0) {
       const names = new Set(columns.map((c) => c.name));
       return visibleColumns.filter((n) => names.has(n));
     }
     return selectVisibleColumns(columns).map((i) => columns[i].name);
-  }, [visibleColumns, columns]);
+  }, [queryMode, visibleColumns, columns]);
 
   return (
     <div className="app">
@@ -640,6 +782,7 @@ export function App() {
             onChange={setTimeRange}
             refreshInterval={refreshInterval}
             onRefreshIntervalChange={setRefreshInterval}
+            refreshDisabled={queryMode === 'fql'}
           />
 
           <select
@@ -654,14 +797,68 @@ export function App() {
           </select>
         </div>
 
-        <SearchBar
-          filters={filters}
-          onChange={setFiltersKeepLimitLast}
-          schema={schema}
-          onExecute={handleExecute}
-          onCancel={handleCancel}
-          loading={loading}
-        />
+        <div className="query-mode-switch">
+          <button
+            className={queryMode === 'builder' ? 'active' : ''}
+            onClick={() => {
+              if (queryMode === 'builder') return;
+              setQueryMode('builder');
+              handleExecute();
+            }}
+          >
+            Builder
+          </button>
+          <button
+            className={queryMode === 'fql' ? 'active' : ''}
+            onClick={() => {
+              if (queryMode === 'fql') return;
+              setQueryMode('fql');
+              handleFqlExecute();
+            }}
+          >
+            FQL
+          </button>
+        </div>
+
+        {queryMode === 'builder' ? (
+          <SearchBar
+            filters={filters}
+            onChange={setFiltersKeepLimitLast}
+            schema={schema}
+            onExecute={handleExecute}
+            onCancel={handleCancel}
+            loading={loading}
+          />
+        ) : (
+          <div className="fql-editor">
+            <textarea
+              className="fql-input"
+              value={fqlText}
+              onChange={(e) => setFqlText(e.target.value.replace(/^\s*\|\s*/, ''))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  if (!loading) handleFqlExecute();
+                }
+              }}
+              placeholder="where host 192.168.1.10 | group by src, dst | sum(bytes)"
+              spellCheck={false}
+              aria-label="FQL query"
+            />
+            <div className="fql-actions">
+              <span className="fql-hint">Ctrl+Enter to run</span>
+              {loading ? (
+                <button className="fql-run-btn" onClick={handleCancel}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="fql-run-btn" onClick={handleFqlExecute}>
+                  Run query
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {queryError && (
           <div className="query-error">
@@ -729,9 +926,11 @@ export function App() {
         )}
         <TimeHistogram
           timeRange={timeRange}
-          filters={filters.map(f => coerceFilterValue(f, schema))}
+          filters={queryMode === 'builder' ? filters.map(f => coerceFilterValue(f, schema)) : []}
           onTimeRangeChange={handleHistogramTimeChange}
           queryGen={queryGen}
+          queryMode={queryMode}
+          fqlQuery={queryMode === 'fql' ? appliedFqlQuery : undefined}
           timezone={timezone}
         />
       </section>
@@ -746,7 +945,7 @@ export function App() {
             loadingMore={loadingMore}
             onRowSelect={handleRowSelect}
             selectedRow={selectedRow}
-            visibleColumns={visibleColumns}
+            visibleColumns={queryMode === 'fql' ? null : visibleColumns}
             onColumnConfigChange={setVisibleColumns}
             onAddFilter={handleAddFilter}
           />

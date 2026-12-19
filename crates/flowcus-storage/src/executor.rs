@@ -780,6 +780,34 @@ fn collect_referenced_columns(query: &Query) -> Vec<String> {
     cols
 }
 
+
+/// Whether a query needs every column from each part.
+fn should_read_all_columns(
+    is_aggregate: bool,
+    has_select_stage: bool,
+    has_select_all: bool,
+) -> bool {
+    has_select_all || (!is_aggregate && !has_select_stage)
+}
+
+/// Select the columns that must be decoded from a part. Aggregate queries pass
+/// only the fields referenced by filters, grouping keys, and aggregate calls.
+fn select_part_output_columns(
+    available_columns: &[String],
+    referenced_columns: &[String],
+    needs_all_columns: bool,
+) -> Vec<String> {
+    if needs_all_columns {
+        available_columns.to_vec()
+    } else {
+        referenced_columns
+            .iter()
+            .filter(|column| available_columns.contains(column))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Collect column names referenced by filter expressions.
 fn collect_filter_column_names(filters: &[&FilterExpr]) -> Vec<String> {
     let mut cols = Vec::new();
@@ -1822,6 +1850,42 @@ impl AggAccumulator {
     }
 }
 
+/// Read numeric aggregate input without converting it to serde_json::Value.
+fn column_numeric_value(column: &ColumnBuffer, row_idx: usize, column_name: &str) -> (f64, u64) {
+    // Match column_to_json semantics: IPv4 columns are strings, not numeric
+    // JSON values, so the previous aggregation path treated them as zero.
+    if column_name.contains("IPv4")
+        || column_name.contains("Ipv4")
+        || column_name == "src"
+        || column_name == "dst"
+        || column_name == "nexthop"
+    {
+        return (0.0, 0);
+    }
+
+    match column {
+        ColumnBuffer::U8(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, u64::from(*value)))
+            .unwrap_or((0.0, 0)),
+        ColumnBuffer::U16(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, u64::from(*value)))
+            .unwrap_or((0.0, 0)),
+        ColumnBuffer::U32(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, u64::from(*value)))
+            .unwrap_or((0.0, 0)),
+        ColumnBuffer::U64(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, *value))
+            .unwrap_or((0.0, 0)),
+        // These types are represented as strings/compound values in query JSON,
+        // so the previous JSON-based aggregation treated them as zero.
+        ColumnBuffer::U128(_) | ColumnBuffer::Mac(_) | ColumnBuffer::VarLen { .. } => (0.0, 0),
+    }
+}
+
 fn json_f64(v: f64) -> serde_json::Value {
     serde_json::Number::from_f64(v)
         .map(serde_json::Value::Number)
@@ -1950,11 +2014,23 @@ impl QueryExecutor {
         // Step 3: Determine columns to read
         let referenced_cols = collect_referenced_columns(query);
         let has_select_stage = query.stages.iter().any(|s| matches!(s, Stage::Select(_)));
-        let needs_all_columns = !has_select_stage
-            || query
-                .stages
-                .iter()
-                .any(|s| matches!(s, Stage::Select(SelectExpr::All | SelectExpr::AllExcept(_))));
+        let has_aggregate_stage = query.stages.iter().any(|s| {
+            matches!(
+                s,
+                Stage::Aggregate(AggExpr::GroupBy { .. })
+                    | Stage::Aggregate(AggExpr::TopN { .. })
+                    | Stage::Aggregate(AggExpr::Sort { .. })
+            )
+        });
+        // Aggregate queries without SELECT only need columns referenced by
+        // filters, grouping keys, and aggregate functions. Reading every
+        // column here needlessly decodes and retains the complete part.
+        let has_select_all = query
+            .stages
+            .iter()
+            .any(|s| matches!(s, Stage::Select(SelectExpr::All | SelectExpr::AllExcept(_))));
+        let needs_all_columns =
+            should_read_all_columns(has_aggregate_stage, has_select_stage, has_select_all);
         plan.columns_to_read = referenced_cols.clone();
 
         // Step 4: Extract filters and pre-resolve constants
@@ -2016,14 +2092,7 @@ impl QueryExecutor {
         };
 
         // Step 6: Determine if this is an aggregate query
-        let is_aggregate = query.stages.iter().any(|s| {
-            matches!(
-                s,
-                Stage::Aggregate(AggExpr::GroupBy { .. })
-                    | Stage::Aggregate(AggExpr::TopN { .. })
-                    | Stage::Aggregate(AggExpr::Sort { .. })
-            )
-        });
+        let is_aggregate = has_aggregate_stage;
         let has_explicit_limit = query
             .stages
             .iter()
@@ -2114,6 +2183,7 @@ impl QueryExecutor {
         // instead of building JSON rows eagerly
         let mut agg_matching_indices: Vec<(usize, u32)> = Vec::new(); // (part_idx, row_idx)
         let mut agg_part_columns: Vec<HashMap<String, ColumnBuffer>> = Vec::new();
+        let mut streamed_group_by_result: Option<(Vec<String>, Vec<Vec<serde_json::Value>>)> = None;
 
         // ================================================================
         // TopN/Sort fast path: read only the sort field column, use a heap
@@ -2145,15 +2215,18 @@ impl QueryExecutor {
                                 local_plan: &mut ExecutionPlan,
                                 remaining_rows: Option<usize>|
          -> std::io::Result<ProcessPartResult> {
-            if part_entry.path.join(".merging").exists() {
-                local_plan.steps.push(PlanStep::PartSkippedMerging {
-                    path: part_entry.path.display().to_string(),
-                });
-                return Ok(ProcessPartResult::SkippedMerge);
-            }
-
-            // Acquire read lock — if a merge is deleting this part, skip it.
+            // Acquire the read lock before checking the part state. The
+            // candidate list may have been collected before a merge committed;
+            // checking only before locking allows a stale path to be read after
+            // the merge releases its write lock and removes the source.
             let locked_result = self.part_locks.with_read(&part_entry.path, || {
+                if part_entry.path.join(".merging").exists() || !part_entry.path.is_dir() {
+                    local_plan.steps.push(PlanStep::PartSkippedMerging {
+                        path: part_entry.path.display().to_string(),
+                    });
+                    return Ok(ProcessPartResult::SkippedMerge);
+                }
+
                 self.process_part_columnar(
                     part_entry,
                     &ast_filters,
@@ -2249,9 +2322,89 @@ impl QueryExecutor {
         // right after the ParallelScan header in the plan.
         let mut part_scan_steps: Vec<PlanStep> = Vec::new();
 
-        if is_aggregate {
+        let is_group_by_query = query.stages.iter().any(|stage| {
+            matches!(stage, Stage::Aggregate(AggExpr::GroupBy { .. }))
+        });
+        if is_aggregate && is_group_by_query {
+            // Process each part and fold it into one query-wide accumulator.
+            let (keys, functions) = query.stages.iter().find_map(|stage| {
+                if let Stage::Aggregate(AggExpr::GroupBy { keys, functions }) = stage {
+                    Some((keys, functions))
+                } else { None }
+            }).expect("GROUP BY stage was detected");
+            let aggregate_limit = query.stages.iter().find_map(|stage| {
+                if let Stage::Aggregate(AggExpr::Limit(n)) = stage { Some(*n) } else { None }
+            });
+            let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
+                HashMap::new();
+            let scan_start = Instant::now();
+            let mut parts_scanned_count = 0usize;
+
+            for part_entry in &filtered_parts {
+                let part_start = Instant::now();
+                let mut local_plan = ExecutionPlan::default();
+                let path = part_entry.path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let result = process_one_part(part_entry, &mut local_plan, None)
+                    .unwrap_or(ProcessPartResult::SkippedMerge);
+                let part_dur = u64::try_from(part_start.elapsed().as_micros()).ok();
+                let (rows_scanned, rows_matched) = match &result {
+                    ProcessPartResult::Rows { rows_scanned, total_matching, .. } =>
+                        (*rows_scanned, *total_matching),
+                    ProcessPartResult::ColumnarData { rows_scanned, matching_indices, .. } =>
+                        (*rows_scanned, matching_indices.len() as u64),
+                    _ => (0, 0),
+                };
+                part_scan_steps.push(PlanStep::PartScan {
+                    part: path, rows_scanned, rows_matched,
+                    bytes_read: local_plan.bytes_read, duration_us: part_dur,
+                });
+                parts_scanned_count += 1;
+
+                match result {
+                    ProcessPartResult::ColumnarData { columns, matching_indices, rows_scanned, .. } => {
+                        total_rows_scanned += rows_scanned;
+                        total_matching_rows += matching_indices.len() as u64;
+                        if total_matching_rows > self.max_aggregate_rows as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                format!("Aggregate query matched {} rows, exceeding limit of {}. Narrow the time range or add filters.", total_matching_rows, self.max_aggregate_rows),
+                            ));
+                        }
+                        self.accumulate_group_by_columnar_part(
+                            keys, functions, &columns, &matching_indices, &mut groups,
+                        );
+                        // Part-local decoded buffers are released at the end of this arm.
+                    }
+                    ProcessPartResult::Rows { rows_scanned, total_matching, .. } => {
+                        total_rows_scanned += rows_scanned;
+                        total_matching_rows += total_matching;
+                        if total_matching_rows > self.max_aggregate_rows as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                format!("Aggregate query matched {} rows, exceeding limit of {}. Narrow the time range or add filters.", total_matching_rows, self.max_aggregate_rows),
+                            ));
+                        }
+                    }
+                    ProcessPartResult::Skipped => parts_skipped_by_index += 1,
+                    ProcessPartResult::SkippedMerge => parts_skipped_by_merge += 1,
+                }
+                plan.steps.extend(local_plan.steps);
+                plan.bytes_read += local_plan.bytes_read;
+                plan.granules_skipped_by_bloom += local_plan.granules_skipped_by_bloom;
+                plan.granules_skipped_by_marks += local_plan.granules_skipped_by_marks;
+            }
+            let scan_us = u64::try_from(scan_start.elapsed().as_micros()).ok();
+            plan.steps.push(PlanStep::ParallelScan {
+                parts_count: parts_scanned_count, duration_us: scan_us,
+            });
+            plan.steps.extend(part_scan_steps);
+            streamed_group_by_result = Some(
+                self.finish_group_by_columnar(keys, functions, aggregate_limit, groups)
+            );
+        } else if is_aggregate {
             // ================================================================
-            // Aggregate queries: parallel scan — must process ALL parts.
+            // Other aggregate queries: parallel scan — must process ALL parts.
             // ================================================================
             struct ParPartResult {
                 result: ProcessPartResult,
@@ -2394,7 +2547,9 @@ impl QueryExecutor {
 
         // Step 9: Apply aggregation or finalize results
         let agg_start = Instant::now();
-        let (result_columns, result_rows) = if is_aggregate {
+        let (result_columns, result_rows) = if let Some(result) = streamed_group_by_result {
+            result
+        } else if is_aggregate {
             self.apply_aggregation_columnar(
                 query,
                 &output_columns,
@@ -2478,11 +2633,13 @@ impl QueryExecutor {
         let total_result_rows = result_rows.len() as u64;
         let paginated_rows = if !is_aggregate {
             let start = (offset as usize).min(result_rows.len());
-            let end = (start + limit as usize).min(result_rows.len());
+            let end = start.saturating_add(limit as usize).min(result_rows.len());
             result_rows[start..end].to_vec()
         } else {
             total_matching_rows = total_result_rows;
-            result_rows
+            let start = (offset as usize).min(result_rows.len());
+            let end = start.saturating_add(limit as usize).min(result_rows.len());
+            result_rows[start..end].to_vec()
         };
 
         let total_parts_skipped =
@@ -2722,9 +2879,34 @@ impl QueryExecutor {
             return self.apply_aggregation_hashmap(query, output_columns, &hash_rows);
         }
 
-        // For columnar aggregate data, reconstruct HashMap rows from the column
-        // buffers. This is the path for aggregate queries that used ColumnarData.
+        // Group-by can operate directly on typed column buffers. Avoid
+        // materializing one HashMap<String, Value> per matching input row.
         if !agg_matching_indices.is_empty() {
+            if let Some((keys, functions)) = query.stages.iter().find_map(|stage| {
+                if let Stage::Aggregate(AggExpr::GroupBy { keys, functions }) = stage {
+                    Some((keys, functions))
+                } else {
+                    None
+                }
+            }) {
+                let limit = query.stages.iter().find_map(|stage| {
+                    if let Stage::Aggregate(AggExpr::Limit(n)) = stage {
+                        Some(*n)
+                    } else {
+                        None
+                    }
+                });
+                return self.execute_group_by_columnar(
+                    keys,
+                    functions,
+                    limit,
+                    agg_part_columns,
+                    agg_matching_indices,
+                );
+            }
+
+            // Keep the existing implementation for TopN and Sort until their
+            // dedicated columnar implementations are introduced.
             let hash_rows: Vec<HashMap<String, serde_json::Value>> = agg_matching_indices
                 .iter()
                 .map(|(part_idx, row_idx)| {
@@ -2814,6 +2996,189 @@ impl QueryExecutor {
             };
             (output_columns.to_vec(), result_rows)
         }
+    }
+
+    /// Execute GROUP BY directly against typed column buffers.
+    ///
+    /// Only group-key values are converted to JSON (once per input row); aggregate
+    /// inputs are read as native integers, avoiding per-row HashMaps and JSON values.
+    fn accumulate_group_by_columnar_part(
+        &self,
+        keys: &[GroupByKey],
+        functions: &[AggCall],
+        columns: &HashMap<String, ColumnBuffer>,
+        matching_indices: &[u32],
+        groups: &mut HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
+    ) {
+        for row_idx in matching_indices {
+            let row_idx = *row_idx as usize;
+            let mut key_parts = Vec::with_capacity(keys.len());
+            let mut key_values = Vec::with_capacity(keys.len());
+
+            for group_key in keys {
+                let (_column_name, value) = match group_key {
+                    GroupByKey::Field(name) => {
+                        let resolved = resolve_field_name(name);
+                        let value = columns
+                            .get(resolved)
+                            .map(|column| column_to_json(column, row_idx, resolved))
+                            .unwrap_or(serde_json::Value::Null);
+                        (resolved.to_string(), value)
+                    }
+                    GroupByKey::Subnet { field, prefix_len } => {
+                        let resolved = resolve_field_name(field);
+                        let value = columns
+                            .get(resolved)
+                            .map(|column| column_to_json(column, row_idx, resolved))
+                            .unwrap_or(serde_json::Value::Null);
+                        let masked = if let Some(address) = value.as_str() {
+                            if let Ok(ip) = address.parse::<std::net::Ipv4Addr>() {
+                                let bits = u32::from(ip);
+                                let mask = if *prefix_len >= 32 {
+                                    u32::MAX
+                                } else {
+                                    u32::MAX << (32 - prefix_len)
+                                };
+                                let masked_ip = std::net::Ipv4Addr::from(bits & mask);
+                                serde_json::Value::String(format!("{masked_ip}/{prefix_len}"))
+                            } else {
+                                value
+                            }
+                        } else {
+                            value
+                        };
+                        (format!("{resolved}/{prefix_len}"), masked)
+                    }
+                    GroupByKey::TimeBucket(duration) => {
+                        let value = columns
+                            .get("flowcusExportTime")
+                            .map(|column| {
+                                column_to_json(column, row_idx, "flowcusExportTime")
+                            })
+                            .unwrap_or(serde_json::Value::Null);
+                        let bucketed = if let Some(timestamp) = value.as_u64() {
+                            let seconds = duration_to_secs(duration);
+                            if seconds == 0 {
+                                value
+                            } else {
+                                serde_json::Value::Number(serde_json::Number::from(
+                                    (timestamp / seconds) * seconds,
+                                ))
+                            }
+                        } else {
+                            value
+                        };
+                        ("time_bucket".to_string(), bucketed)
+                    }
+                };
+                key_parts.push(format!("{value}"));
+                key_values.push(value);
+            }
+
+            let key = key_parts.join("|");
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    key_values,
+                    functions
+                        .iter()
+                        .map(|_| AggAccumulator::default())
+                        .collect(),
+                )
+            });
+
+            for (index, function) in functions.iter().enumerate() {
+                let (value, raw) = if let Some(field) = function.field.as_deref() {
+                    let resolved = resolve_field_name(field);
+                    columns
+                        .get(resolved)
+                        .map(|column| column_numeric_value(column, row_idx, resolved))
+                        .unwrap_or((0.0, 0))
+                } else {
+                    (1.0, 0)
+                };
+                entry.1[index].accumulate(value, raw, function.func);
+            }
+        }
+
+
+    }
+
+    fn finish_group_by_columnar(
+        &self,
+        keys: &[GroupByKey],
+        functions: &[AggCall],
+        limit: Option<u64>,
+        groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let mut column_names = Vec::with_capacity(keys.len() + functions.len());
+        for group_key in keys {
+            match group_key {
+                GroupByKey::Field(name) => {
+                    column_names.push(resolve_field_name(name).to_string());
+                }
+                GroupByKey::Subnet { field, prefix_len } => {
+                    column_names.push(format!("{}/{prefix_len}", resolve_field_name(field)));
+                }
+                GroupByKey::TimeBucket(_) => column_names.push("time_bucket".to_string()),
+            }
+        }
+        for function in functions {
+            let name = match (&function.func, &function.field) {
+                (func, Some(field)) => format!("{func:?}({field})").to_lowercase(),
+                (func, None) => format!("{func:?}()").to_lowercase(),
+            };
+            column_names.push(name);
+        }
+
+        let mut result_rows: Vec<Vec<serde_json::Value>> = groups
+            .into_values()
+            .map(|(mut key_values, accumulators)| {
+                for (index, function) in functions.iter().enumerate() {
+                    key_values.push(accumulators[index].result(function.func));
+                }
+                key_values
+            })
+            .collect();
+
+        if !functions.is_empty() {
+            let aggregate_column_index = keys.len();
+            result_rows.sort_by(|left, right| {
+                let left_value = left
+                    .get(aggregate_column_index)
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                let right_value = right
+                    .get(aggregate_column_index)
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                right_value
+                    .partial_cmp(&left_value)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        if let Some(limit) = limit {
+            result_rows.truncate(limit as usize);
+        }
+
+        (column_names, result_rows)
+    }
+
+
+    fn execute_group_by_columnar(
+        &self,
+        keys: &[GroupByKey],
+        functions: &[AggCall],
+        limit: Option<u64>,
+        part_columns: &[HashMap<String, ColumnBuffer>],
+        matching_indices: &[(usize, u32)],
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let mut groups = HashMap::new();
+        for (part_idx, row_idx) in matching_indices {
+            self.accumulate_group_by_columnar_part(
+                keys, functions, &part_columns[*part_idx], &[*row_idx], &mut groups,
+            );
+        }
+        self.finish_group_by_columnar(keys, functions, limit, groups)
     }
 
     fn execute_group_by(
@@ -3607,6 +3972,7 @@ impl QueryExecutor {
         time_start: u64,
         time_end: u64,
         bucket_ms: u64,
+        bytes_mode: bool,
         mut on_progress: impl FnMut(&HistogramResult),
     ) -> std::io::Result<HistogramResult> {
         let table = Table::open(self.table_base.parent().unwrap_or(Path::new(".")), "flows")?;
@@ -3664,6 +4030,7 @@ impl QueryExecutor {
                     &bloom_lookups,
                     &bloom_list_lookups,
                     &filter_col_names,
+                    bytes_mode,
                 );
                 match result {
                     Ok((counts, rows)) if rows > 0 => Some((counts, rows)),
@@ -3729,6 +4096,7 @@ impl QueryExecutor {
         bloom_lookups: &[(String, Vec<u8>)],
         bloom_list_lookups: &[(String, Vec<Vec<u8>>)],
         filter_col_names: &[String],
+        bytes_mode: bool,
     ) -> std::io::Result<(Vec<u64>, u64)> {
         let num_buckets = bucket_starts.len();
         let mut counts = vec![0u64; num_buckets];
@@ -3867,6 +4235,37 @@ impl QueryExecutor {
             }
         }
 
+        // In byte mode, decode the flow octet counter. Prefer the standard
+        // delta counter; fall back to the total counter used by some exporters.
+        let byte_values = if bytes_mode {
+            let byte_column = if available_columns.iter().any(|name| name == "octetDeltaCount") {
+                Some("octetDeltaCount")
+            } else if available_columns.iter().any(|name| name == "octetTotalCount") {
+                Some("octetTotalCount")
+            } else {
+                None
+            };
+            byte_column.and_then(|name| {
+                let storage_type = col_types.get(name).copied().unwrap_or(StorageType::U64);
+                decode::decode_column(
+                    &part_dir.join("columns").join(format!("{name}.col")),
+                    storage_type,
+                ).ok()
+            })
+        } else {
+            None
+        };
+
+        let row_bytes = |row_idx: usize| -> u64 {
+            match &byte_values {
+                Some(ColumnBuffer::U64(v)) => v.get(row_idx).copied().unwrap_or(0),
+                Some(ColumnBuffer::U32(v)) => v.get(row_idx).copied().unwrap_or(0) as u64,
+                Some(ColumnBuffer::U16(v)) => v.get(row_idx).copied().unwrap_or(0) as u64,
+                Some(ColumnBuffer::U8(v)) => v.get(row_idx).copied().unwrap_or(0) as u64,
+                _ => 0,
+            }
+        };
+
         // Decode flowcusExportTime column for bucketing (now U64 milliseconds).
         let export_time_col = if !decoded.contains_key("flowcusExportTime") {
             let col_path = part_dir.join("columns/flowcusExportTime.col");
@@ -3915,10 +4314,11 @@ impl QueryExecutor {
                         if let Some(&ts) = time_values.get(row_idx) {
                             if ts >= win_start && ts < win_end {
                                 let bi = bucket_idx(bucket_starts, bucket_ms, ts);
+                                let value = if bytes_mode { row_bytes(row_idx) } else { 1 };
                                 if let Some(c) = counts.get_mut(bi) {
-                                    *c += 1;
+                                    *c += value;
                                 }
-                                total_matching += 1;
+                                total_matching += value;
                             }
                         }
                     }
@@ -3930,10 +4330,11 @@ impl QueryExecutor {
                     if let Some(&ts) = time_values.get(row_idx) {
                         if ts >= win_start && ts < win_end {
                             let bi = bucket_idx(bucket_starts, bucket_ms, ts);
+                            let value = if bytes_mode { row_bytes(row_idx) } else { 1 };
                             if let Some(c) = counts.get_mut(bi) {
-                                *c += 1;
+                                *c += value;
                             }
-                            total_matching += 1;
+                            total_matching += value;
                         }
                     }
                 }
@@ -4368,7 +4769,7 @@ impl QueryExecutor {
             let bloom_path = part_dir.join("columns").join(format!("{col_name}.bloom"));
             let bloom_result = self.cache.get_blooms_for_column(&bloom_path, col_name);
             if let Err(e) = &bloom_result {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && !part_dir.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("Part merged away: {}", bloom_path.display()),
@@ -4412,7 +4813,7 @@ impl QueryExecutor {
             let bloom_path = part_dir.join("columns").join(format!("{col_name}.bloom"));
             let bloom_result = self.cache.get_blooms_for_column(&bloom_path, col_name);
             if let Err(e) = &bloom_result {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && !part_dir.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("Part merged away: {}", bloom_path.display()),
@@ -4457,7 +4858,7 @@ impl QueryExecutor {
             let marks_path = part_dir.join("columns").join(format!("{col_name}.mrk"));
             let marks_result = self.cache.get_marks_for_column(&marks_path, col_name);
             if let Err(e) = &marks_result {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && !part_dir.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("Part merged away: {}", marks_path.display()),
@@ -4624,15 +5025,8 @@ impl QueryExecutor {
         // ---------------------------------------------------------------
 
         // Determine which columns to output
-        let output_col_names: Vec<String> = if needs_all_columns {
-            available_columns.clone()
-        } else {
-            referenced_cols
-                .iter()
-                .filter(|c| available_columns.contains(c))
-                .cloned()
-                .collect()
-        };
+        let output_col_names =
+            select_part_output_columns(&available_columns, referenced_cols, needs_all_columns);
 
         // Parallel decode of remaining output columns not already decoded
         let remaining_cols: Vec<String> = output_col_names
@@ -4779,6 +5173,125 @@ mod tests {
             columns_to_read: Vec::new(),
             bytes_read: 0,
         }
+    }
+
+    #[test]
+    fn columnar_group_by_counts_without_materializing_row_maps() {
+        let executor = QueryExecutor::new(Path::new("/tmp/flowcus-test"), 1024);
+        let mut columns = HashMap::new();
+        columns.insert(
+            "protocolIdentifier".to_string(),
+            ColumnBuffer::U8(vec![6, 17, 6]),
+        );
+        columns.insert(
+            "octetDeltaCount".to_string(),
+            ColumnBuffer::U64(vec![100, 200, 300]),
+        );
+        let part_columns = vec![columns];
+        let matching_indices = vec![(0, 0), (0, 1), (0, 2)];
+        let keys = vec![GroupByKey::Field("proto".to_string())];
+        let functions = vec![
+            AggCall {
+                func: AggFunc::Count,
+                field: None,
+            },
+            AggCall {
+                func: AggFunc::Sum,
+                field: Some("bytes".to_string()),
+            },
+        ];
+
+        let (output_columns, rows) = executor.execute_group_by_columnar(
+            &keys,
+            &functions,
+            None,
+            &part_columns,
+            &matching_indices,
+        );
+
+        assert_eq!(
+            output_columns,
+            vec!["protocolIdentifier", "count()", "sum(bytes)"]
+        );
+        let results: HashMap<u64, (u64, f64)> = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row[0].as_u64().unwrap(),
+                    (
+                        row[1].as_u64().unwrap(),
+                        row[2].as_f64().unwrap(),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(results.get(&6), Some(&(2, 400.0)));
+        assert_eq!(results.get(&17), Some(&(1, 200.0)));
+    }
+
+    #[test]
+    fn column_numeric_value_reads_native_integer_buffers() {
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U8(vec![6]), 0, "protocolIdentifier"),
+            (6.0, 6)
+        );
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U32(vec![65_000]), 0, "bgpSourceAsNumber"),
+            (65_000.0, 65_000)
+        );
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U64(vec![u64::MAX]), 0, "octetDeltaCount"),
+            (u64::MAX as f64, u64::MAX)
+        );
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U32(vec![0x0a00_0001]), 0, "sourceIPv4Address"),
+            (0.0, 0)
+        );
+    }
+
+    #[test]
+    fn aggregate_column_selection_excludes_unreferenced_columns() {
+        let available = vec![
+            "protocolIdentifier".to_string(),
+            "flowcusExportTime".to_string(),
+            "sourceIPv4Address".to_string(),
+            "destinationIPv4Address".to_string(),
+            "octetDeltaCount".to_string(),
+            "applicationName".to_string(),
+        ];
+        let referenced = vec![
+            "protocolIdentifier".to_string(),
+            "flowcusExportTime".to_string(),
+        ];
+
+        let needs_all = should_read_all_columns(true, false, false);
+        assert!(!needs_all, "aggregate query without SELECT must not read all columns");
+        let selected = select_part_output_columns(&available, &referenced, needs_all);
+
+        assert_eq!(
+            selected,
+            vec![
+                "protocolIdentifier".to_string(),
+                "flowcusExportTime".to_string(),
+            ]
+        );
+        assert!(!selected.contains(&"applicationName".to_string()));
+        assert!(!selected.contains(&"sourceIPv4Address".to_string()));
+    }
+
+    #[test]
+    fn explicit_select_all_still_reads_all_columns_for_aggregate() {
+        assert!(should_read_all_columns(true, true, true));
+    }
+
+    #[test]
+    fn non_aggregate_without_select_still_reads_all_columns() {
+        let available = vec!["protocolIdentifier".to_string(), "applicationName".to_string()];
+        let referenced = vec!["protocolIdentifier".to_string()];
+
+        let selected = select_part_output_columns(&available, &referenced, true);
+
+        assert_eq!(selected, available);
     }
 
     #[test]

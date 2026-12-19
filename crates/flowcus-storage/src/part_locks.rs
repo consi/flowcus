@@ -83,6 +83,34 @@ impl PartLocks {
         Some(result)
     }
 
+    /// Execute `f` while holding write locks for every part in `part_dirs`.
+    ///
+    /// Paths are sorted and deduplicated before acquiring locks. This gives
+    /// callers a consistent lock order and prevents deadlocks when multiple
+    /// parts must be committed or removed as one operation. If any lock cannot
+    /// be acquired within the timeout, all previously acquired locks are
+    /// released and `f` is not executed.
+    pub fn with_write_many<F, R>(&self, part_dirs: &[PathBuf], f: F) -> Option<R>
+    where
+        F: FnOnce() -> R,
+    {
+        let mut paths = part_dirs.to_vec();
+        paths.sort();
+        paths.dedup();
+
+        let locks: Vec<Arc<RwLock<()>>> =
+            paths.iter().map(|path| self.get_lock(path)).collect();
+        let mut guards = Vec::with_capacity(locks.len());
+
+        for lock in &locks {
+            guards.push(try_write_timeout(lock)?);
+        }
+
+        let result = f();
+        drop(guards);
+        Some(result)
+    }
+
     /// Remove stale entries from the lock map. Call periodically to avoid
     /// unbounded growth from deleted parts.
     pub fn prune(&self) {
@@ -124,5 +152,58 @@ fn try_write_timeout(lock: &RwLock<()>) -> Option<std::sync::RwLockWriteGuard<'_
             }
             Err(std::sync::TryLockError::Poisoned(_)) => return None,
         }
+    }
+}
+ 
+#[cfg(test)]
+mod tests {
+    use super::PartLocks;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn with_write_many_does_not_run_if_any_lock_is_busy() {
+        let locks = PartLocks::new();
+        let first = PathBuf::from("/tmp/flowcus-part-lock-first");
+        let second = PathBuf::from("/tmp/flowcus-part-lock-second");
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader_locks = locks.clone();
+        let reader_second = second.clone();
+
+        let reader = std::thread::spawn(move || {
+            reader_locks.with_read(&reader_second, || {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let called = AtomicBool::new(false);
+        let result = locks.with_write_many(&[first.clone(), second], || {
+            called.store(true, Ordering::SeqCst);
+        });
+
+        assert!(result.is_none());
+        assert!(!called.load(Ordering::SeqCst));
+
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+
+        // The first lock was released when acquisition of the second failed.
+        assert!(locks.with_write(&first, || ()).is_some());
+    }
+
+    #[test]
+    fn with_write_many_deduplicates_paths() {
+        let locks = PartLocks::new();
+        let path = PathBuf::from("/tmp/flowcus-part-lock-duplicate");
+        assert_eq!(
+            locks.with_write_many(&[path.clone(), path], || 42),
+            Some(42)
+        );
     }
 }

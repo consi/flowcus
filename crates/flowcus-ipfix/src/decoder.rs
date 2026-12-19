@@ -74,7 +74,7 @@ pub fn decode_message(msg: &mut IpfixMessage, raw: &[u8], session: &mut SessionS
                 // Clone template to release the immutable borrow on session,
                 // allowing mutable access for option metadata extraction.
                 let tmpl_owned = session
-                    .get_template(exporter, domain, data_set.template_id)
+                    .get_template(exporter, domain, data_set.template_id, proto_ver)
                     .cloned();
                 if let Some(tmpl) = tmpl_owned {
                     if tmpl.scope_field_count > 0 {

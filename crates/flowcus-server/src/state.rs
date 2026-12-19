@@ -227,11 +227,17 @@ impl QueryCache {
     }
 
     /// Compute a cache key from the query string and pagination params.
-    pub fn cache_key(query: &str, offset: u64, limit: u64) -> u64 {
+    pub fn cache_key(
+        query: &str,
+        offset: u64,
+        limit: u64,
+        time_range: Option<(u64, u64)>,
+    ) -> u64 {
         let mut hasher = DefaultHasher::new();
         query.hash(&mut hasher);
         offset.hash(&mut hasher);
         limit.hash(&mut hasher);
+        time_range.hash(&mut hasher);
         hasher.finish()
     }
 

@@ -284,7 +284,7 @@ pub async fn scan_once(
             let sess = session.lock().await;
             needed
                 .iter()
-                .all(|&tid| sess.get_template(exporter, domain, tid).is_some())
+                .all(|&tid| sess.get_template(exporter, domain, tid, parsed.header.version).is_some())
         };
 
         if all_present {
