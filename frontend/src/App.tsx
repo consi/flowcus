@@ -303,9 +303,10 @@ export function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [queryGen, setQueryGen] = useState(0);
+  const [appliedFqlQuery, setAppliedFqlQuery] = useState<string | undefined>(undefined);
   const [queryMode, setQueryMode] = useState<'builder' | 'fql'>('builder');
   const [fqlText, setFqlText] = useState(
-    '| group by src, sport, dst, dport, proto | sum(bytes), sum(packets), count()'
+    '| where host 192.168.1.10 and port 80 | group by src, dst, sport, dport, proto | sum(bytes), sum(packets), count()'
   );
 
   // Query state — initialized from URL params if present
@@ -426,6 +427,7 @@ export function App() {
     setQueryError(null);
     setSelectedRow(null);
     setQueryGen((g) => g + 1);
+    setAppliedFqlQuery(undefined);
     lastStructuredReq.current = req;
 
     try {
@@ -482,7 +484,6 @@ export function App() {
     setLoading(true);
     setQueryError(null);
     setSelectedRow(null);
-    setQueryGen((g) => g + 1);
     lastStructuredReq.current = null;
 
     try {
@@ -495,6 +496,8 @@ export function App() {
       setAllRows(res.rows);
       setStats(res.stats);
       setExplain(null);
+      setAppliedFqlQuery(query);
+      setQueryGen((g) => g + 1);
       lastFqlReq.current = {
         query,
         timeRange: res.time_range,
@@ -789,6 +792,7 @@ export function App() {
             onChange={setTimeRange}
             refreshInterval={refreshInterval}
             onRefreshIntervalChange={setRefreshInterval}
+            refreshDisabled={queryMode === 'fql'}
           />
 
           <select
@@ -806,13 +810,21 @@ export function App() {
         <div className="query-mode-switch">
           <button
             className={queryMode === 'builder' ? 'active' : ''}
-            onClick={() => setQueryMode('builder')}
+            onClick={() => {
+              if (queryMode === 'builder') return;
+              setQueryMode('builder');
+              handleExecute();
+            }}
           >
             Builder
           </button>
           <button
             className={queryMode === 'fql' ? 'active' : ''}
-            onClick={() => setQueryMode('fql')}
+            onClick={() => {
+              if (queryMode === 'fql') return;
+              setQueryMode('fql');
+              handleFqlExecute();
+            }}
           >
             FQL
           </button>
@@ -924,10 +936,11 @@ export function App() {
         )}
         <TimeHistogram
           timeRange={timeRange}
-          filters={filters.map(f => coerceFilterValue(f, schema))}
+          filters={queryMode === 'builder' ? filters.map(f => coerceFilterValue(f, schema)) : []}
           onTimeRangeChange={handleHistogramTimeChange}
           queryGen={queryGen}
           queryMode={queryMode}
+          fqlQuery={queryMode === 'fql' ? appliedFqlQuery : undefined}
           timezone={timezone}
         />
       </section>

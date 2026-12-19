@@ -521,6 +521,10 @@ impl Parser {
     // -----------------------------------------------------------------------
 
     fn parse_stage(&mut self) -> Result<Stage, ParseError> {
+        // Accept an explicit SQL-like `where` keyword as an alias for a filter stage.
+        if self.eat("where") {
+            return self.parse_filter_expr().map(Stage::Filter);
+        }
         if self.check("select") {
             return self.parse_select_stage();
         }
@@ -599,7 +603,7 @@ impl Parser {
             .to_ascii_lowercase();
 
         match text.as_str() {
-            "src" | "dst" | "ip" => self.parse_ip_filter(),
+            "src" | "dst" | "ip" | "host" => self.parse_ip_filter(),
             "sport" | "dport" | "port" => self.parse_port_filter(),
             "proto" => self.parse_proto_filter(),
             _ => self.parse_field_or_numeric_filter(),
@@ -1166,7 +1170,7 @@ impl Parser {
         let lower = text.to_ascii_lowercase();
         matches!(
             lower.as_str(),
-            "src" | "dst" | "ip" | "sport" | "dport" | "port" | "proto" | "not" | "flags"
+            "src" | "dst" | "ip" | "host" | "sport" | "dport" | "port" | "proto" | "not" | "flags"
                 | "select" | "group" | "top" | "bottom" | "sort" | "limit" | "("
         ) || {
             // Any identifier followed by a comparison operator
@@ -1492,6 +1496,37 @@ mod tests {
             &q.stages[2],
             Stage::Aggregate(AggExpr::TopN { .. })
         ));
+    }
+
+    #[test]
+    fn test_parse_host_filter_matches_any_ip_direction() {
+        let q = parse("last 1h | where host 192.168.1.10").unwrap();
+        assert_eq!(q.stages.len(), 1);
+        match &q.stages[0] {
+            Stage::Filter(FilterExpr::Ip(f)) => {
+                assert_eq!(f.direction, IpDirection::Any);
+                assert!(!f.negated);
+                assert!(matches!(&f.value, IpValue::Addr(addr) if addr == "192.168.1.10"));
+            }
+            _ => panic!("expected host IP filter"),
+        }
+
+        let q = parse("last 1h | host 192.168.1.0/24").unwrap();
+        match &q.stages[0] {
+            Stage::Filter(FilterExpr::Ip(f)) => {
+                assert_eq!(f.direction, IpDirection::Any);
+                assert!(matches!(&f.value, IpValue::Cidr(cidr) if cidr == "192.168.1.0/24"));
+            }
+            _ => panic!("expected host CIDR filter"),
+        }
+    }
+
+    #[test]
+    fn test_parse_where_keyword() {
+        let q = parse("last 1h | where src 192.168.1.10 and proto tcp | group by dst | sum(bytes)").unwrap();
+        assert_eq!(q.stages.len(), 2);
+        assert!(matches!(&q.stages[0], Stage::Filter(FilterExpr::And(_, _))));
+        assert!(matches!(&q.stages[1], Stage::Aggregate(AggExpr::GroupBy { .. })));
     }
 
     #[test]

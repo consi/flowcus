@@ -13,6 +13,7 @@ interface TimeHistogramProps {
   /** Incremented each time the main query is executed, forces histogram refresh. */
   queryGen: number;
   queryMode: 'builder' | 'fql';
+  fqlQuery?: string;
   timezone?: string;
 }
 
@@ -98,6 +99,7 @@ export function TimeHistogram({
   onTimeRangeChange,
   queryGen,
   queryMode,
+  fqlQuery,
   timezone,
 }: TimeHistogramProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -164,6 +166,7 @@ export function TimeHistogram({
         logic: 'and',
         buckets: 60,
         bytes: metricMode === 'bytes',
+        fql_query: queryMode === 'fql' ? fqlQuery : undefined,
       }),
       signal: controller.signal,
     }).then(async (response) => {
@@ -239,7 +242,7 @@ export function TimeHistogram({
       }
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [applyEvent, metricMode]);
+  }, [applyEvent, metricMode, fqlQuery, queryMode]);
 
   // Builder mode refreshes with the main query. In FQL mode the standard
   // time-range picker is independent of the FQL text, so use its value
