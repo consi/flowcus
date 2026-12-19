@@ -932,6 +932,25 @@ impl PartWriter {
         Ok(())
     }
 
+    /// Write a durable merge journal into the invisible staging directory.
+    ///
+    /// The journal is moved into place together with the part by the atomic
+    /// directory rename, so readers can never observe a merged target before
+    /// its recovery marker exists.
+    pub fn write_merge_journal(&self, sources: &[PathBuf]) -> std::io::Result<()> {
+        let marker_path = self.inprogress_dir.join(".merging");
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)?;
+        writeln!(marker, "FLOWCUS_MERGE_V1")?;
+        for source in sources {
+            writeln!(marker, "{}", source.display())?;
+        }
+        marker.sync_all()?;
+        Self::fsync_dir(&self.inprogress_dir)
+    }
+
     /// Finalize the part: write metadata files, fsync, and atomically rename
     /// from `.inprogress` to the final path.
     pub fn finish(self, metadata: &PartMetadata) -> std::io::Result<PathBuf> {
