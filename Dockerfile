@@ -1,6 +1,9 @@
 # Stage 1: Build frontend
 FROM node:22-bookworm-slim AS frontend
 
+ARG FLOWCUS_BASE_PATH=/
+ENV FLOWCUS_BASE_PATH=${FLOWCUS_BASE_PATH}
+
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci

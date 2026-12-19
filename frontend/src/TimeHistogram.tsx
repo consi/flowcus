@@ -1,3 +1,4 @@
+import { API_BASE } from './apiBase';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   type StructuredTimeRange,
@@ -143,7 +144,7 @@ export function TimeHistogram({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    fetch('/api/stats/histogram', {
+    fetch(`${API_BASE}/stats/histogram`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
       body: JSON.stringify({
